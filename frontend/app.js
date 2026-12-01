@@ -834,14 +834,6 @@ async function loadOptions() {
     // keep defaults
   }
 
-  try {
-    const res = await api("/api/model-prices");
-    state.modelPrices = (res.data && res.data.prices) || {};
-  } catch (_) {
-    // 价格拿不到不影响模型选择，只是不显示标注
-    state.modelPrices = {};
-  }
-
   fillSelect(el.model, state.options.models);
   fillSelect(el.settingsModel, state.options.models);
   fillSelect(el.quality, state.options.qualities);
@@ -854,6 +846,33 @@ async function loadOptions() {
   if (el.settingsModel && el.settingsAspectRatio) {
     updateModelDependentOptions(el.settingsModel, el.settingsAspectRatio, el.settingsImageSize, null, null, el.settingsQuality);
   }
+
+  // 价格来自上游，慢或失败都不该拖住模型下拉；拿到后再补一次标注
+  loadModelPrices();
+}
+
+async function loadModelPrices() {
+  const modelValue = el.model ? el.model.value : "";
+  const ratioValue = el.aspectRatio ? el.aspectRatio.value : "";
+  const sizeValue = el.imageSize ? el.imageSize.value : "";
+  const settingsModelValue = el.settingsModel ? el.settingsModel.value : "";
+  const settingsRatioValue = el.settingsAspectRatio ? el.settingsAspectRatio.value : "";
+  const settingsSizeValue = el.settingsImageSize ? el.settingsImageSize.value : "";
+
+  try {
+    const res = await api("/api/model-prices");
+    state.modelPrices = (res.data && res.data.prices) || {};
+  } catch (_) {
+    state.modelPrices = {};
+    return;
+  }
+
+  fillSelect(el.model, state.options.models);
+  fillSelect(el.settingsModel, state.options.models);
+  applyModelValue(el.model, null, modelValue);
+  applyModelValue(el.settingsModel, null, settingsModelValue);
+  updateModelDependentOptions(el.model, el.aspectRatio, el.imageSize, ratioValue, sizeValue, el.quality);
+  updateModelDependentOptions(el.settingsModel, el.settingsAspectRatio, el.settingsImageSize, settingsRatioValue, settingsSizeValue, el.settingsQuality);
 }
 
 function selectedModel() {
@@ -1058,7 +1077,7 @@ async function scanFolder() {
 }
 
 async function restoreLatestJob() {
-  const list = await api("/api/jobs");
+  const list = await api("/api/jobs?kind=batch");
   const jobs = list.data || [];
   if (!jobs.length) return;
 
@@ -1180,12 +1199,10 @@ async function refreshSchedules() {
     renderSchedule(schedule);
 
     if (schedule?.status === "submitted" && schedule.job_id) {
-      if (state.currentJobId !== schedule.job_id) {
-        state.currentJobId = schedule.job_id;
-        state.lastJobSig = "";
-        state.resultFilter = "all";
-      }
-      startPolling();
+      // 定时任务提交后重新读取“当前最新任务”，不要直接相信历史
+      // schedule.job_id。记录有保留上限，几个旧定时任务可能指向已清理
+      // 的 ID；旧逻辑会把界面切到不存在的任务，看起来像记录丢了。
+      await restoreLatestJob();
       stopSchedulePolling();
     } else if (!schedule || ["cancelled", "failed"].includes(schedule.status)) {
       stopSchedulePolling();
@@ -1339,7 +1356,7 @@ async function refreshJob() {
   state.pollInFlight = true;
   try {
     if (!state.currentJobId) {
-      const list = await api("/api/jobs");
+      const list = await api("/api/jobs?kind=batch");
       const jobs = list.data || [];
       if (!jobs.length) return;
       state.currentJobId = jobs[0].id;

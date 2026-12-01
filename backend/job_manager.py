@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import hashlib
@@ -12,16 +12,20 @@ from typing import Any, Literal
 
 from .api_client import NoovaApiError, NoovaClient, clip
 from .config import (
+    ALL_ASPECT_RATIOS,
     DEFAULT_MODEL_ID,
     JOBS_PATH,
     SCHEDULES_PATH,
+    assert_row_reference,
     assert_safe_directory,
     assert_safe_file,
     ensure_dirs,
+    get_model_info,
     get_model_poll_param,
     get_model_poll_endpoint,
     get_model_poll_timeout_sec,
     load_settings,
+    model_supports_quality,
 )
 
 TaskStatus = Literal[
@@ -85,6 +89,15 @@ class JobTask:
     remote_task_id: str | None = None
     output_path: str | None = None
     result_url: str | None = None
+    # 「百货」行式任务会覆盖任务级的模型 / 比例 / 尺寸，并回带行标识。
+    # 旧版任务记录没有这些字段，全部留空即可保持原行为。
+    row_key: str = ""
+    row_index: int = -1
+    model: str = ""
+    aspect_ratio: str = ""
+    quality: str = ""
+    image_size: str = ""
+    output_name: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,10 +115,21 @@ class JobTask:
             "remote_task_id": self.remote_task_id,
             "output_path": self.output_path,
             "result_url": self.result_url,
+            "row_key": self.row_key,
+            "row_index": self.row_index,
+            "model": self.model,
+            "aspect_ratio": self.aspect_ratio,
+            "quality": self.quality,
+            "image_size": self.image_size,
+            "output_name": self.output_name,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "JobTask":
+        try:
+            row_index = int(data.get("row_index")) if data.get("row_index") is not None else -1
+        except (TypeError, ValueError):
+            row_index = -1
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:10]),
             image_path=str(data.get("image_path") or ""),
@@ -121,6 +145,13 @@ class JobTask:
             remote_task_id=data.get("remote_task_id"),
             output_path=data.get("output_path"),
             result_url=data.get("result_url"),
+            row_key=str(data.get("row_key") or ""),
+            row_index=row_index,
+            model=str(data.get("model") or ""),
+            aspect_ratio=str(data.get("aspect_ratio") or ""),
+            quality=str(data.get("quality") or ""),
+            image_size=str(data.get("image_size") or ""),
+            output_name=str(data.get("output_name") or ""),
         )
 
 
@@ -145,6 +176,8 @@ class BatchJob:
     started_at: str | None = None
     finished_at: str | None = None
     cancel_flag: bool = False
+    #: "batch"（源文件夹批量）或 "baihuo"（行式表格提交）
+    kind: str = "batch"
 
     def counts(self) -> dict[str, int]:
         total = len(self.tasks)
@@ -182,6 +215,7 @@ class BatchJob:
             "auto_retry_failed": self.auto_retry_failed,
             "max_retry_count": self.max_retry_count,
             "retry_attempt_count": self.retry_attempt_count,
+            "kind": self.kind,
             "total": c["total"],
             "success": c["success"],
             "failed": c["failed"],
@@ -243,6 +277,7 @@ class BatchJob:
             started_at=data.get("started_at"),
             finished_at=data.get("finished_at"),
             cancel_flag=bool(data.get("cancel_flag") or False),
+            kind=str(data.get("kind") or "batch"),
         )
 
 
@@ -319,6 +354,7 @@ class JobManager:
         self._persist_lock = asyncio.Lock()
         self._schedule_persist_lock = asyncio.Lock()
         self._active_job_id: str | None = None
+        self._job_tasks: dict[str, asyncio.Task[None]] = {}
         self._schedule_task: asyncio.Task[None] | None = None
         self._schedule_event = asyncio.Event()
         self._last_save_time: float = 0.0
@@ -472,9 +508,11 @@ class JobManager:
             except (OSError, TypeError, ValueError) as exc:
                 print(f"[批量出图] 定时计划写盘失败: {clip(exc)}")
 
-    def list_jobs(self) -> list[dict[str, Any]]:
+    def list_jobs(self, kind: str = "") -> list[dict[str, Any]]:
         """只返回概要。前端拿列表只为了知道最近任务的 id，不需要子任务明细。"""
         jobs = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
+        if kind:
+            jobs = [job for job in jobs if job.kind == kind]
         return [j.to_summary() for j in jobs]
 
     def list_schedules(self) -> list[dict[str, Any]]:
@@ -772,8 +810,171 @@ class JobManager:
             self._active_job_id = job.id
 
         await self._save_jobs(force=True)
-        asyncio.create_task(self._run_job(job.id))
+        self._start_job_task(job.id)
         return job
+
+    async def create_rows_job(self, payload: dict[str, Any]) -> BatchJob:
+        """创建「百货」页面的一次多行任务。
+
+        和源文件夹批量的区别：每个任务直接绑定自己那一行的参考图与模型参数，
+        行号 / 行标识随任务一起持久化，前端轮询时按行聚合状态。
+        """
+        active = self.has_active_job()
+        if active:
+            raise ValueError(f"已有任务正在运行：{active.id}，请等待完成或先取消")
+
+        settings = load_settings()
+        output_raw = str(payload.get("output_dir") or settings.get("output_dir") or "").strip()
+        if not output_raw:
+            raise ValueError("请先在设置中配置输出文件夹")
+        output_base = assert_safe_directory(Path(output_raw), field_name="输出文件夹") / "百货"
+        output_base.mkdir(parents=True, exist_ok=True)
+
+        concurrency = int(payload.get("concurrency") or settings.get("concurrency") or 6)
+        concurrency = max(1, min(concurrency, 10))
+        poll_interval_sec = float(
+            payload.get("poll_interval_sec")
+            if payload.get("poll_interval_sec") is not None
+            else (settings.get("poll_interval_sec") or 20)
+        )
+        poll_interval_sec = max(1.0, min(poll_interval_sec, 60.0))
+        auto_retry_failed = bool(settings.get("auto_retry_failed") or False)
+        max_retry_count = max(0, min(int(settings.get("max_retry_count") or 0), 10))
+        if not auto_retry_failed:
+            max_retry_count = 0
+
+        rows = [row for row in (payload.get("rows") or []) if str(row.get("prompt") or "").strip()]
+        if not rows:
+            raise ValueError("至少填写 1 行有效的提示词")
+        if len(rows) > 50:
+            raise ValueError("一次最多提交 50 行")
+
+        total_images = 0
+        job_tasks: list[JobTask] = []
+        used_row_keys: set[str] = set()
+
+        for order, row in enumerate(rows):
+            index = int(row.get("index") if row.get("index") is not None else order)
+            prompt = str(row.get("prompt") or "").strip()
+            model = str(row.get("model") or "").strip()
+            if get_model_info(model).get("id") != model:
+                raise ValueError(f"第 {index + 1} 行：不支持的模型 {model or '（空）'}")
+
+            model_info = get_model_info(model)
+            ratio = str(row.get("aspect_ratio") or "9:16").strip()
+            allowed_ratios = set(model_info.get("aspect_ratios") or []) or set(ALL_ASPECT_RATIOS)
+            if ratio not in allowed_ratios:
+                raise ValueError(f"第 {index + 1} 行：{model} 不支持比例 {ratio}")
+
+            quality = str(row.get("quality") or "").strip()
+            if not model_supports_quality(model):
+                quality = ""
+            elif not quality:
+                quality = str(settings.get("quality") or "auto")
+
+            image_size = str(row.get("image_size") or "").strip()
+            if image_size and image_size not in {"1K", "2K", "4K"}:
+                raise ValueError(f"第 {index + 1} 行：不支持的图像尺寸 {image_size}")
+            if image_size and not (model_info.get("image_sizes") or []):
+                image_size = ""
+
+            count = int(row.get("count") or 1)
+            if count < 1 or count > 50:
+                raise ValueError(f"第 {index + 1} 行：次数需要在 1–50 之间")
+            total_images += count
+
+            ref_paths: list[Path] = []
+            for ref in row.get("refs") or []:
+                raw_path = str((ref or {}).get("path") if isinstance(ref, dict) else ref or "").strip()
+                if not raw_path:
+                    continue
+                ref_paths.append(
+                    assert_row_reference(Path(raw_path), field_name=f"第 {index + 1} 行参考图")
+                )
+            if len(ref_paths) > 3:
+                ref_paths = ref_paths[:3]
+
+            source_path = ref_paths[-1] if ref_paths else None
+            extra_paths = ref_paths[:-1] if ref_paths else []
+
+            prompt_name = folder_name_from_prompt(prompt, 32)
+            row_dir = output_base / f"行{index + 1}-{prompt_name}"
+            row_dir.mkdir(parents=True, exist_ok=True)
+
+            row_key = str(row.get("key") or "").strip() or uuid.uuid4().hex[:12]
+            if row_key in used_row_keys:
+                row_key = f"{row_key}-{uuid.uuid4().hex[:4]}"
+            used_row_keys.add(row_key)
+
+            source_stem = source_path.stem if source_path else f"行{index + 1}"
+            source_name = source_path.name if source_path else f"{source_stem}.png"
+
+            for copy_index in range(count):
+                output_name = (
+                    source_stem if count == 1 else f"{source_stem}_{copy_index + 1:02d}"
+                )
+                job_tasks.append(
+                    JobTask(
+                        id=uuid.uuid4().hex[:10],
+                        image_path=str(source_path) if source_path else "",
+                        image_name=source_name,
+                        prompt_name=prompt_name,
+                        prompt=prompt,
+                        source_dir="",
+                        output_dir=str(row_dir.resolve()),
+                        extra_image_1=str(extra_paths[0]) if len(extra_paths) > 0 else "",
+                        extra_image_2=str(extra_paths[1]) if len(extra_paths) > 1 else "",
+                        row_key=row_key,
+                        row_index=index,
+                        model=model,
+                        aspect_ratio=ratio,
+                        quality=quality,
+                        image_size=image_size,
+                        output_name=output_name,
+                    )
+                )
+
+        if not job_tasks:
+            raise ValueError("没有可执行的子任务")
+        if total_images > 200:
+            raise ValueError(f"本次将生成 {total_images} 张，超过单次 200 张的上限")
+
+        first = rows[0]
+        job = BatchJob(
+            id=uuid.uuid4().hex[:12],
+            source_dir="",
+            output_dir=str(output_base.resolve()),
+            model=str(first.get("model") or DEFAULT_MODEL_ID),
+            aspect_ratio=str(first.get("aspect_ratio") or "9:16"),
+            quality=str(first.get("quality") or "auto"),
+            image_size=str(first.get("image_size") or ""),
+            concurrency=concurrency,
+            poll_interval_sec=poll_interval_sec,
+            auto_retry_failed=auto_retry_failed,
+            max_retry_count=max_retry_count,
+            tasks=job_tasks,
+            kind="baihuo",
+            message="百货批量任务",
+        )
+
+        async with self._lock:
+            self._jobs[job.id] = job
+            self._active_job_id = job.id
+
+        await self._save_jobs(force=True)
+        self._start_job_task(job.id)
+        return job
+
+    def _start_job_task(self, job_id: str) -> None:
+        """Run a job and retain its task so cancellation can interrupt I/O."""
+        task = asyncio.create_task(self._run_job(job_id))
+        self._job_tasks[job_id] = task
+
+        def forget(done: asyncio.Task[None]) -> None:
+            if self._job_tasks.get(job_id) is done:
+                self._job_tasks.pop(job_id, None)
+
+        task.add_done_callback(forget)
 
     async def cancel_job(self, job_id: str) -> BatchJob:
         job = self._jobs.get(job_id)
@@ -782,6 +983,30 @@ class JobManager:
         job.cancel_flag = True
         if job.status in {"queued", "running"}:
             job.message = "正在取消..."
+
+        task = self._job_tasks.get(job_id)
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        # A task cancelled before its coroutine starts has no finally block.
+        # Finalize the state here as well so it can never leave an active lock.
+        if job.status in {"queued", "running"}:
+            job.status = "cancelled"
+            job.message = "任务已取消"
+            job.finished_at = now_str()
+        if job.status == "cancelled":
+            for task_item in job.tasks:
+                if task_item.status not in {"success", "failed", "cancelled"}:
+                    task_item.status = "cancelled"
+                    task_item.message = "已取消"
+        if self._active_job_id == job.id and job.status not in {"queued", "running"}:
+            self._active_job_id = None
+            self._schedule_event.set()
+
         await self._save_jobs(force=True)
         return job
 
@@ -817,7 +1042,7 @@ class JobManager:
             self._active_job_id = job.id
 
         await self._save_jobs(force=True)
-        asyncio.create_task(self._run_job(job.id))
+        self._start_job_task(job.id)
         return job
 
     async def delete_job(self, job_id: str) -> BatchJob:
@@ -964,8 +1189,12 @@ class JobManager:
     ) -> None:
         poll_interval = float(job.poll_interval_sec or settings.get("poll_interval_sec") or 3)
         configured_timeout = float(settings.get("poll_timeout_sec") or 300)
-        model_timeout = get_model_poll_timeout_sec(job.model)
-        poll_timeout = max(configured_timeout, float(model_timeout or 0))
+        # 行式任务里每行可以是不同模型，取所有子任务模型的最长等待时间
+        model_timeout = max(
+            [float(get_model_poll_timeout_sec(task.model or job.model) or 0) for task in job.tasks]
+            or [0.0]
+        )
+        poll_timeout = max(configured_timeout, model_timeout)
         semaphore = asyncio.Semaphore(job.concurrency)
         image_cache: dict[str, str] = {}
         image_upload_tasks: dict[str, asyncio.Task[str]] = {}
@@ -1046,10 +1275,16 @@ class JobManager:
                 task.message = "已取消"
                 return
 
-            image_path = Path(task.image_path)
+            # 行式任务按行覆盖模型参数；普通批量任务这些字段为空，回落到任务级参数
+            model_id = task.model or job.model
+            aspect_ratio = task.aspect_ratio or job.aspect_ratio
+            quality = task.quality or job.quality
+            image_size = task.image_size or job.image_size or "1K"
+
+            image_path = Path(task.image_path) if task.image_path else None
             prompt_dir = Path(task.output_dir)
             prompt_dir.mkdir(parents=True, exist_ok=True)
-            fname = task.image_name
+            fname = task.image_name or (image_path.name if image_path else "文生图")
 
             # Build fixed_url_list from pre-uploaded lookup
             fixed_url_list: list[str] = []
@@ -1057,47 +1292,49 @@ class JobManager:
                 if raw_path and raw_path in fixed_url_lookup:
                     fixed_url_list.append(fixed_url_lookup[raw_path])
 
-            # Upload source image via STS direct upload (cached per unique image path)
-            task.status = "uploading"
-            task.message = "正在上传：" + fname
-            cache_key = str(image_path)
+            source_url = ""
+            if image_path is not None:
+                # Upload source image via STS direct upload (cached per unique image path)
+                task.status = "uploading"
+                task.message = "正在上传：" + fname
+                cache_key = str(image_path)
 
-            async with cache_lock:
-                source_url = image_cache.get(cache_key)
+                async with cache_lock:
+                    source_url = image_cache.get(cache_key)
+                    if source_url is None:
+                        upload_task = image_upload_tasks.get(cache_key)
+                        if upload_task is None:
+                            upload_task = asyncio.create_task(client.upload_image_direct(image_path))
+                            image_upload_tasks[cache_key] = upload_task
+
                 if source_url is None:
-                    upload_task = image_upload_tasks.get(cache_key)
-                    if upload_task is None:
-                        upload_task = asyncio.create_task(client.upload_image_direct(image_path))
-                        image_upload_tasks[cache_key] = upload_task
-
-            if source_url is None:
-                try:
-                    source_url = await upload_task
-                except Exception:
+                    try:
+                        source_url = await upload_task
+                    except Exception:
+                        async with cache_lock:
+                            if image_upload_tasks.get(cache_key) is upload_task:
+                                image_upload_tasks.pop(cache_key, None)
+                        raise
                     async with cache_lock:
+                        image_cache[cache_key] = source_url
                         if image_upload_tasks.get(cache_key) is upload_task:
                             image_upload_tasks.pop(cache_key, None)
-                    raise
-                async with cache_lock:
-                    image_cache[cache_key] = source_url
-                    if image_upload_tasks.get(cache_key) is upload_task:
-                        image_upload_tasks.pop(cache_key, None)
 
             if job.cancel_flag:
                 task.status = "cancelled"
                 task.message = "已取消"
                 return
 
-            # Submit: fixed refs first, then source
+            # Submit: fixed refs first, then source（没有参考图时直接文生图）
             task.status = "submitting"
             task.message = "正在提交：" + fname
-            all_urls = fixed_url_list + [source_url]
+            all_urls = fixed_url_list + ([source_url] if source_url else [])
             remote_id = await client.create_draw_task(
-                model=job.model,
+                model=model_id,
                 prompt=task.prompt,
-                aspect_ratio=job.aspect_ratio,
-                quality=job.quality,
-                image_size=job.image_size or "1K",
+                aspect_ratio=aspect_ratio,
+                quality=quality,
+                image_size=image_size,
                 urls=all_urls,
             )
             task.remote_task_id = remote_id
@@ -1114,8 +1351,8 @@ class JobManager:
                 poll_interval=int(poll_interval),
                 cancel_check=cancel_check,
                 poll_timeout=poll_timeout,
-                poll_param=get_model_poll_param(job.model),
-                poll_endpoint=get_model_poll_endpoint(job.model),
+                poll_param=get_model_poll_param(model_id),
+                poll_endpoint=get_model_poll_endpoint(model_id),
             )
 
             if job.cancel_flag:
@@ -1132,8 +1369,15 @@ class JobManager:
                 if final_url:
                     task.status = "downloading"
                     task.message = "正在下载结果"
-                    suffix = self._guess_suffix(final_url, image_path.suffix or ".png")
-                    output_path = unique_output_path(prompt_dir, image_path.stem, suffix)
+                    fallback_suffix = (image_path.suffix if image_path else "") or ".png"
+                    suffix = self._guess_suffix(final_url, fallback_suffix)
+                    if task.output_name:
+                        stem = task.output_name
+                    elif image_path is not None:
+                        stem = image_path.stem
+                    else:
+                        stem = f"行{task.row_index + 1}_{task.id[:4]}"
+                    output_path = unique_output_path(prompt_dir, stem, suffix)
                     await client.download_file(final_url, output_path)
                     task.output_path = str(output_path.resolve())
                     task.result_url = final_url

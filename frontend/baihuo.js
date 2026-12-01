@@ -1,0 +1,1897 @@
+/* ==========================================================================
+   百货 · 行式批量出图
+   每一行 = 模型 + 模型版本 + 提示词 + 参考图 + 比例 + 分辨率 + 次数。
+   提交后按 row_key 把后端子任务状态聚合回对应行；行数据存在 localStorage。
+   ========================================================================== */
+
+(function () {
+  "use strict";
+
+  const STORAGE_KEY = "batch-image-baihuo-v1";
+  const MAX_ROWS = 50;
+  const MAX_REFS = 3;
+  const MAX_COUNT = 50;
+  const MAX_FILE_BYTES = 25 * 1024 * 1024;
+  //: 缩略图加载前的透明占位，避免出现浏览器默认的破图图标
+  const BLANK_IMG = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+
+  const FALLBACK_MODELS = [
+    { id: "GPT Image 2.5 sunburst", name: "GPT Image 2.5 sunburst", aspect_ratios: ["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "9:21", "2:1", "1:2", "3:1", "1:3"], image_sizes: [], supports_quality: true },
+    { id: "gpt-image-2.5-flare-1K", name: "gpt-image-2.5-flare-1K", aspect_ratios: ["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "9:21", "2:1", "1:2", "3:1", "1:3"], image_sizes: [], supports_quality: true },
+    { id: "GPT-Image-2-L", name: "GPT-Image-2-L", aspect_ratios: ["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "9:21", "2:1", "1:2", "3:1", "1:3"], image_sizes: [], supports_quality: true },
+    { id: "nano-banana-2", name: "nano-banana-2", aspect_ratios: ["auto", "1:1", "3:2", "2:3", "16:9", "9:16", "21:9", "5:4", "4:5", "1:4", "4:1", "1:8", "8:1", "4:3", "3:4"], image_sizes: ["1K", "2K", "4K"], supports_quality: false },
+    { id: "Nano Banana 2.1", name: "Nano Banana 2.1", aspect_ratios: ["auto", "1:1", "3:2", "2:3", "16:9", "9:16", "21:9", "5:4", "4:5", "1:4", "4:1", "1:8", "8:1", "4:3", "3:4"], image_sizes: ["1K", "2K", "4K"], supports_quality: false },
+    { id: "nano-banana-pro", name: "nano-banana-pro", aspect_ratios: ["auto", "1:1", "16:9", "9:16", "21:9", "2:3", "3:2", "4:3", "3:4", "4:5", "5:4"], image_sizes: ["1K", "2K", "4K"], supports_quality: false },
+  ];
+
+  const PROVIDERS = [
+    { id: "gpt", label: "GPT" },
+    { id: "nano", label: "Nano" },
+  ];
+
+  const state = {
+    rows: [],
+    selected: new Set(),
+    models: FALLBACK_MODELS,
+    prices: {},
+    settings: null,
+    credit: null,
+    jobId: null,
+    jobStatus: "",
+    jobSummary: "",
+    jobCounts: { success: 0, failed: 0, total: 0 },
+    pollTimer: null,
+    pollInFlight: false,
+    lastSig: "",
+    lastFocused: null,
+    initialized: false,
+    initPromise: null,
+    activeRowId: null,
+    uploadRowId: "",
+    pathRowId: "",
+    refBusyRowId: "",
+    picker: { mode: "", rowId: "" },
+    resultsRowId: "",
+    submitting: false,
+    clearArmed: false,
+    clearTimer: null,
+    toastTimer: null,
+    thumbCache: new Map(),
+    rawCache: new Map(),
+    newRowIds: new Set(),
+    focusRowId: "",
+    listenersBound: false,
+  };
+
+  /* ---------- 小工具 ---------- */
+
+  const $ = (id) => document.getElementById(id);
+  const token = () => window.__APP_TOKEN__ || "";
+
+  function uid() {
+    return "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  }
+
+  function escapeHtml(value) {
+    return String(value ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+  }
+
+  function basename(path) {
+    const text = String(path || "");
+    const parts = text.split(/[\\/]/);
+    return parts[parts.length - 1] || text;
+  }
+
+  function formatInt(value) {
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.round(number).toLocaleString("zh-CN") : "0";
+  }
+
+  function currentView() {
+    return location.hash.replace(/^#\/?/, "") === "baihuo" ? "baihuo" : "batch";
+  }
+
+  async function bhApi(path, options = {}) {
+    const { timeoutMs = 20000, ...rest } = options;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let response;
+    try {
+      response = await fetch(path, {
+        ...rest,
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Auth-Token": token(),
+          ...(rest.headers || {}),
+        },
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") throw new Error("请求超时，请检查网络或上游服务");
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch (_) {
+      payload = null;
+    }
+    if (!response.ok) {
+      if (response.status === 401) {
+        throw new Error("访问令牌已失效，请刷新页面（服务重启后令牌会更新）");
+      }
+      const detail = (payload ? (payload.detail || payload.message) : null) || `请求失败 (${response.status})`;
+      throw new Error(formatErrorDetail(detail));
+    }
+    return payload;
+  }
+
+  function formatErrorDetail(detail) {
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail) && detail.length) {
+      const first = detail[0];
+      if (first && typeof first.msg === "string") {
+        return first.msg.replace(/^Value error,\s*/, "");
+      }
+    }
+    try {
+      return JSON.stringify(detail);
+    } catch (_) {
+      return "请求失败";
+    }
+  }
+
+  function toast(message, kind = "") {
+    const node = $("bh-toast");
+    if (!node) return;
+    node.textContent = message;
+    node.classList.toggle("is-error", kind === "error");
+    node.classList.toggle("is-success", kind === "success");
+    node.hidden = false;
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      node.hidden = true;
+    }, kind === "error" ? 5200 : 3200);
+  }
+
+  function refreshIcons() {
+    if (typeof window.refreshIcons === "function") window.refreshIcons();
+  }
+
+  /* ---------- 模型 ---------- */
+
+  function providerOf(modelId) {
+    return /nano/i.test(String(modelId || "")) ? "nano" : "gpt";
+  }
+
+  function modelInfo(modelId) {
+    return state.models.find((item) => item.id === modelId) || state.models[0] || FALLBACK_MODELS[0];
+  }
+
+  function modelsOf(provider) {
+    const list = state.models.filter((item) => providerOf(item.id) === provider);
+    return list.length ? list : state.models;
+  }
+
+  function ratiosOf(modelId) {
+    const ratios = modelInfo(modelId).aspect_ratios || ["1:1"];
+    return ratios.length ? ratios : ["1:1"];
+  }
+
+  function sizesOf(modelId) {
+    return modelInfo(modelId).image_sizes || [];
+  }
+
+  function defaultModel() {
+    const fromSettings = state.settings && state.settings.model;
+    if (fromSettings && state.models.some((item) => item.id === fromSettings)) return fromSettings;
+    return (state.models[0] || FALLBACK_MODELS[0]).id;
+  }
+
+  function makeRow(seed = {}) {
+    const model = seed.model && state.models.some((item) => item.id === seed.model)
+      ? seed.model
+      : defaultModel();
+    const ratios = ratiosOf(model);
+    const sizes = sizesOf(model);
+    const ratio = seed.ratio && ratios.includes(seed.ratio)
+      ? seed.ratio
+      : (ratios.includes("9:16") ? "9:16" : ratios[0]);
+    const size = sizes.length
+      ? (seed.size && sizes.includes(seed.size) ? seed.size : sizes[0])
+      : "";
+    return {
+      id: seed.id || uid(),
+      model,
+      ratio,
+      size,
+      count: clampCount(seed.count),
+      prompt: String(seed.prompt || ""),
+      refs: Array.isArray(seed.refs)
+        ? seed.refs
+            .filter((ref) => ref && ref.path)
+            .slice(0, MAX_REFS)
+            .map((ref) => ({ path: String(ref.path), name: String(ref.name || basename(ref.path)) }))
+        : [],
+      status: ["ready", "submitting", "generating", "success", "failed", "cancelled"].includes(seed.status)
+        ? seed.status
+        : "ready",
+      message: String(seed.message || ""),
+      jobId: String(seed.jobId || ""),
+      outputs: Array.isArray(seed.outputs)
+        ? seed.outputs
+            .filter((item) => item && item.path)
+            .map((item) => ({ path: String(item.path), name: String(item.name || basename(item.path)), url: String(item.url || "") }))
+        : [],
+    };
+  }
+
+  function clampCount(value) {
+    const number = Math.round(Number(value));
+    if (!Number.isFinite(number)) return 1;
+    return Math.max(1, Math.min(number, MAX_COUNT));
+  }
+
+  /* ---------- 持久化 ---------- */
+
+  function loadStored() {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+    } catch (_) {
+      parsed = null;
+    }
+    if (Array.isArray(parsed)) {
+      // 早期结构：直接存了数组
+      return { rows: parsed.map((item) => makeRow(item)), jobId: null };
+    }
+    if (parsed && Array.isArray(parsed.rows)) {
+      return {
+        rows: parsed.rows.map((item) => makeRow(item)),
+        jobId: parsed.jobId ? String(parsed.jobId) : null,
+      };
+    }
+    return { rows: null, jobId: null };
+  }
+
+  function saveRows() {
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          rows: state.rows.map((row) => ({
+            id: row.id,
+            model: row.model,
+            ratio: row.ratio,
+            size: row.size,
+            count: row.count,
+            prompt: row.prompt,
+            refs: row.refs,
+            status: row.status,
+            message: row.message,
+            jobId: row.jobId,
+            outputs: row.outputs,
+          })),
+          jobId: state.jobId,
+          savedAt: Date.now(),
+        })
+      );
+    } catch (_) {
+      // localStorage 满了也不该打断出图
+    }
+  }
+
+  /* ---------- 选择状态 ---------- */
+
+  function selectedRows() {
+    return state.rows.filter((row) => state.selected.has(row.id));
+  }
+
+  function readyRows() {
+    return state.rows.filter((row) => row.status === "ready" && row.prompt.trim());
+  }
+
+  function willGenerate() {
+    return readyRows().reduce((sum, row) => sum + row.count, 0);
+  }
+
+  function isJobRunning() {
+    return !!state.jobId && !["completed", "failed", "cancelled"].includes(state.jobStatus);
+  }
+
+  function rowIsActive(row) {
+    return row.status === "submitting" || row.status === "generating";
+  }
+
+  /* ---------- 渲染 ---------- */
+
+  const el = {
+    rows: $("bh-rows"),
+    empty: $("bh-empty"),
+    table: document.querySelector(".bh-table"),
+    summary: $("bh-summary"),
+    selectedCount: $("bh-selected-count"),
+    deleteCount: $("bh-delete-count"),
+    successCount: $("bh-success-count"),
+    failedCount: $("bh-failed-count"),
+    checkAll: $("bh-check-all"),
+    duplicate: $("bh-duplicate"),
+    deleteSelected: $("bh-delete-selected"),
+    clear: $("bh-clear"),
+    clearLabel: $("bh-clear-label"),
+    clearSuccess: $("bh-clear-success"),
+    clearFailed: $("bh-clear-failed"),
+    add1: $("bh-add-1"),
+    add5: $("bh-add-5"),
+    submit: $("bh-submit"),
+    submitLabel: $("bh-submit-label"),
+    cancel: $("bh-cancel"),
+    cost: $("bh-cost-text"),
+    outputPath: $("bh-output-path"),
+    toast: $("bh-toast"),
+    fileInput: $("bh-file-input"),
+  };
+
+  function providerOptionsHtml(provider) {
+    return PROVIDERS.map(
+      (item) => `<option value="${item.id}"${item.id === provider ? " selected" : ""}>${item.label}</option>`
+    ).join("");
+  }
+
+  function versionOptionsHtml(row) {
+    return modelsOf(providerOf(row.model))
+      .map((item) => `<option value="${escapeHtml(item.id)}"${item.id === row.model ? " selected" : ""}>${escapeHtml(item.id)}</option>`)
+      .join("");
+  }
+
+  function ratioOptionsHtml(row) {
+    return ratiosOf(row.model)
+      .map((value) => `<option value="${escapeHtml(value)}"${value === row.ratio ? " selected" : ""}>${escapeHtml(value)}</option>`)
+      .join("");
+  }
+
+  function sizeOptionsHtml(row) {
+    const sizes = sizesOf(row.model);
+    if (!sizes.length) return `<option value="">—</option>`;
+    return sizes.map((value) => `<option value="${escapeHtml(value)}"${value === row.size ? " selected" : ""}>${escapeHtml(value)}</option>`).join("");
+  }
+
+  function refsHtml(row) {
+    const list = row.refs
+      .map(
+        (ref, index) => `
+        <li class="bh-ref">
+          <img class="bh-ref-thumb" src="${BLANK_IMG}" data-thumb="${escapeHtml(ref.path)}" alt="" loading="lazy" />
+          <span class="bh-ref-name" title="${escapeHtml(ref.path)}">${escapeHtml(ref.name || basename(ref.path))}</span>
+          <button class="bh-ref-remove" type="button" data-act="remove-ref" data-ref-index="${index}" title="移除这张参考图" aria-label="移除 ${escapeHtml(ref.name || basename(ref.path))}">
+            <i data-lucide="x"></i>
+          </button>
+        </li>`
+      )
+      .join("");
+
+    const empty = row.refs.length ? "" : `<div class="bh-ref-empty">拖入 / 粘贴图片，最多 3 张</div>`;
+    const busy = state.refBusyRowId === row.id ? " is-busy" : "";
+    const pathOpen = state.pathRowId === row.id;
+    const pathForm = pathOpen
+      ? `<div class="bh-ref-path">
+          <input type="text" data-role="ref-path" placeholder="粘贴本机图片完整路径" value="" />
+          <button class="btn secondary" type="button" data-act="path-confirm">确定</button>
+          <button class="btn ghost" type="button" data-act="path-cancel">取消</button>
+        </div>`
+      : "";
+
+    return `
+      <div class="bh-refs${busy}" data-drop-row="${row.id}">
+        ${list ? `<ul class="bh-ref-list">${list}</ul>` : ""}
+        ${empty}
+        <div class="bh-ref-actions">
+          <button class="bh-ref-action" type="button" data-act="upload">上传</button>
+          <span class="bh-ref-sep" aria-hidden="true">|</span>
+          <button class="bh-ref-action" type="button" data-act="gallery">画廊选图</button>
+          <span class="bh-ref-sep" aria-hidden="true">|</span>
+          <button class="bh-ref-action" type="button" data-act="used">已用图片</button>
+          <span class="bh-ref-sep" aria-hidden="true">|</span>
+          <button class="bh-ref-action" type="button" data-act="path">输入</button>
+          <span class="bh-ref-sep" aria-hidden="true">|</span>
+          <button class="bh-ref-action is-danger" type="button" data-act="clear-refs"${row.refs.length ? "" : " disabled"}>清空</button>
+        </div>
+        ${pathForm}
+      </div>`;
+  }
+
+  function statusHtml(row) {
+    const labels = {
+      ready: "就绪",
+      submitting: "提交中",
+      generating: "生成中",
+      success: "成功",
+      failed: "失败",
+      cancelled: "已取消",
+    };
+    const status = row.status || "ready";
+    // 提示词为空的行不参与提交，标签也要和汇总的「就绪」口径一致
+    const draft = status === "ready" && !String(row.prompt || "").trim();
+    const cssStatus = draft ? "draft" : status;
+    const label = draft ? "待填写" : (labels[status] || "就绪");
+    const sub = draft ? "" : statusSubText(row);
+    return `
+      <span class="bh-status ${cssStatus}">
+        <span class="bh-status-dot" aria-hidden="true"></span>
+        <span>${label}</span>
+      </span>
+      ${sub ? `<span class="bh-status-sub${status === "failed" ? " is-error" : ""}" title="${escapeHtml(sub)}">${escapeHtml(sub)}</span>` : ""}`;
+  }
+
+  function updateStatusCell(row) {
+    if (!el.rows) return;
+    const tr = el.rows.querySelector(`tr[data-row-id="${CSS.escape(row.id)}"]`);
+    if (!tr) return;
+    const cell = tr.querySelector(".bh-cell-status");
+    if (cell) cell.innerHTML = statusHtml(row);
+  }
+
+  function announce(text) {
+    const node = $("bh-live");
+    if (!node) return;
+    node.textContent = "";
+    window.setTimeout(() => {
+      node.textContent = text;
+    }, 30);
+  }
+
+  function statusSubText(row) {
+    if (row.status === "failed") {
+      return shorten(row.message || "生成失败", 26);
+    }
+    if (row.status === "generating" || row.status === "submitting") {
+      return row.message ? shorten(row.message, 22) : "";
+    }
+    if (row.status === "success" && row.outputs.length > 1) {
+      return `${row.outputs.length} 张`;
+    }
+    return "";
+  }
+
+  function shorten(text, limit) {
+    const value = String(text || "").replace(/\s+/g, " ").trim();
+    return value.length > limit ? `${value.slice(0, limit - 1)}…` : value;
+  }
+
+  function actionsHtml(row) {
+    const hasOutputs = row.outputs.length > 0;
+    const locked = rowIsActive(row);
+    return `
+      <div class="bh-row-actions">
+        <button class="bh-icon-btn${hasOutputs ? " is-active" : ""}" type="button" data-act="results" title="${hasOutputs ? "查看生成结果" : "暂无生成结果"}" aria-label="查看生成结果"${hasOutputs ? "" : " disabled"}>
+          <i data-lucide="images"></i>
+        </button>
+        <button class="bh-icon-btn" type="button" data-act="duplicate" title="复制这一行" aria-label="复制这一行"${isJobRunning() && locked ? " disabled" : ""}>
+          <i data-lucide="copy"></i>
+        </button>
+        <button class="bh-icon-btn danger" type="button" data-act="delete" title="删除这一行" aria-label="删除这一行"${isJobRunning() && locked ? " disabled" : ""}>
+          <i data-lucide="trash-2"></i>
+        </button>
+      </div>`;
+  }
+
+  function rowHtml(row, index) {
+    const isSelected = state.selected.has(row.id);
+    const isNew = state.newRowIds.has(row.id);
+    const sizes = sizesOf(row.model);
+    return `
+      <tr class="bh-row${isSelected ? " is-selected" : ""}${isNew ? " is-new" : ""}" data-row-id="${escapeHtml(row.id)}">
+        <td class="bh-cell-check">
+          <input class="bh-check" type="checkbox" data-role="select" aria-label="选择第 ${index + 1} 行"${isSelected ? " checked" : ""} />
+        </td>
+        <td class="bh-cell-index">${index + 1}</td>
+        <td class="bh-cell-model" data-label="模型">
+          <div class="bh-model-pick" data-provider="${providerOf(row.model)}">
+            <span class="bh-provider-dot" aria-hidden="true"></span>
+            <select class="bh-select" data-role="provider" aria-label="第 ${index + 1} 行模型">
+              ${providerOptionsHtml(providerOf(row.model))}
+            </select>
+          </div>
+        </td>
+        <td class="bh-cell-version" data-label="模型版本">
+          <select class="bh-select" data-role="version" aria-label="第 ${index + 1} 行模型版本">
+            ${versionOptionsHtml(row)}
+          </select>
+        </td>
+        <td class="bh-cell-prompt">
+          <textarea class="bh-prompt" data-role="prompt" spellcheck="false" placeholder="描述这张商品图：主体、场景、光线、构图…">${escapeHtml(row.prompt)}</textarea>
+        </td>
+        <td class="bh-cell-refs">${refsHtml(row)}</td>
+        <td class="bh-cell-ratio" data-label="比例">
+          <select class="bh-select" data-role="ratio" aria-label="第 ${index + 1} 行比例">
+            ${ratioOptionsHtml(row)}
+          </select>
+        </td>
+        <td class="bh-cell-res" data-label="分辨率">
+          <select class="bh-select" data-role="size" aria-label="第 ${index + 1} 行分辨率"${sizes.length ? "" : " disabled"}>
+            ${sizeOptionsHtml(row)}
+          </select>
+        </td>
+        <td class="bh-cell-count" data-label="次数">
+          <div class="bh-stepper">
+            <button class="bh-step" type="button" data-act="count-dec" title="减少一次" aria-label="减少次数"${row.count <= 1 ? " disabled" : ""}>
+              <i data-lucide="minus"></i>
+            </button>
+            <input class="bh-count-input" type="number" min="1" max="${MAX_COUNT}" step="1" inputmode="numeric" data-role="count" value="${row.count}" aria-label="第 ${index + 1} 行生成次数" />
+            <button class="bh-step" type="button" data-act="count-inc" title="增加一次" aria-label="增加次数"${row.count >= MAX_COUNT ? " disabled" : ""}>
+              <i data-lucide="plus"></i>
+            </button>
+          </div>
+        </td>
+        <td class="bh-cell-status">${statusHtml(row)}</td>
+        <td class="bh-cell-actions">${actionsHtml(row)}</td>
+      </tr>`;
+  }
+
+  function addRowHtml() {
+    return `<tr class="bh-add-row">
+      <td colspan="11">
+        <button type="button" data-act="add-row">
+          <i data-lucide="plus"></i>
+          <span>新增 1 行</span>
+        </button>
+      </td>
+    </tr>`;
+  }
+
+  function render() {
+    if (!el.rows) return;
+    el.rows.innerHTML = state.rows.map((row, index) => rowHtml(row, index)).join("") + addRowHtml();
+    const isEmpty = state.rows.length === 0;
+    if (el.table) el.table.hidden = isEmpty;
+    if (el.empty) el.empty.hidden = !isEmpty;
+    state.newRowIds.clear();
+    updateToolbar();
+    updateFooter();
+    hydrateThumbs(el.rows);
+    el.rows.querySelectorAll(".bh-prompt").forEach(autoGrow);
+    if (state.focusRowId) {
+      const target = el.rows.querySelector(
+        `tr[data-row-id="${CSS.escape(state.focusRowId)}"] [data-role="prompt"]`
+      );
+      state.focusRowId = "";
+      if (target) target.focus();
+    }
+    refreshIcons();
+  }
+
+  function renderRowStatus(row) {
+    if (!el.rows) return;
+    const tr = el.rows.querySelector(`tr[data-row-id="${CSS.escape(row.id)}"]`);
+    if (!tr) return;
+    const statusCell = tr.querySelector(".bh-cell-status");
+    if (statusCell) statusCell.innerHTML = statusHtml(row);
+    const actionsCell = tr.querySelector(".bh-cell-actions");
+    if (actionsCell) actionsCell.innerHTML = actionsHtml(row);
+    const providerWrap = tr.querySelector(".bh-model-pick");
+    if (providerWrap) providerWrap.setAttribute("data-provider", providerOf(row.model));
+  }
+
+  function updateToolbar() {
+    const total = state.rows.length;
+    const ready = readyRows().length;
+    const will = willGenerate();
+    const success = state.rows.filter((row) => row.status === "success").length;
+    const failed = state.rows.filter((row) => row.status === "failed").length;
+    const selected = state.selected.size;
+
+    if (el.summary) {
+      el.summary.innerHTML = `共 <b>${total}</b> 行 · 就绪 <b>${ready}</b> · 将生成 <b>${will}</b> 张`;
+    }
+    if (el.selectedCount) el.selectedCount.textContent = String(selected);
+    if (el.deleteCount) el.deleteCount.textContent = String(selected);
+    if (el.successCount) el.successCount.textContent = String(success);
+    if (el.failedCount) el.failedCount.textContent = String(failed);
+    if (el.duplicate) el.duplicate.disabled = selected === 0;
+    if (el.deleteSelected) el.deleteSelected.disabled = selected === 0;
+    if (el.clearSuccess) el.clearSuccess.disabled = success === 0;
+    if (el.clearFailed) el.clearFailed.disabled = failed === 0;
+    if (el.clear) el.clear.disabled = total === 0 || isJobRunning();
+    if (el.checkAll) {
+      const allSelected = total > 0 && selected === total;
+      el.checkAll.checked = allSelected;
+      el.checkAll.indeterminate = selected > 0 && !allSelected;
+    }
+  }
+
+  function updateFooter() {
+    const will = willGenerate();
+    const ready = readyRows();
+    const running = isJobRunning();
+
+    if (el.submit) {
+      el.submit.disabled = will === 0 || state.submitting || running;
+    }
+    if (el.submitLabel) {
+      el.submitLabel.textContent = state.submitting
+        ? "正在提交…"
+        : `开始提交（${will} 张）`;
+    }
+    if (el.cancel) el.cancel.hidden = !running;
+
+    if (el.cost) {
+      let priced = 0;
+      let pricedCount = 0;
+      let unknown = false;
+      ready.forEach((row) => {
+        const entry = state.prices[row.model];
+        const once = entry ? Number(entry.price_once) : NaN;
+        if (entry && entry.price_type === "per_request" && Number.isFinite(once) && once >= 0) {
+          priced += once * row.count;
+          pricedCount += 1;
+        } else {
+          unknown = true;
+        }
+      });
+      const balance = formatBalance(state.credit);
+      const credits = pricedCount > 0 ? ` · 约 ${formatInt(priced)} 积分` : "";
+      const unknownText = unknown && pricedCount > 0 ? " · 部分模型价格未知" : "";
+      el.cost.textContent = `本次预估：${will} 张${credits}${unknownText} / 当前余额：${balance}`;
+    }
+
+    if (el.outputPath) {
+      const dir = state.settings && state.settings.output_dir;
+      el.outputPath.textContent = dir ? `输出至 ${dir}` : "输出至 默认输出目录（可在设置中修改）";
+      el.outputPath.title = dir || "";
+    }
+  }
+
+  function formatBalance(value) {
+    if (value === null || value === undefined || value === "") return "--";
+    const number = Number(value);
+    if (!Number.isFinite(number)) return "--";
+    return number.toLocaleString("zh-CN", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+  }
+
+  /* ---------- 缩略图 ---------- */
+
+  function cachedImage(cache, url, key) {
+    if (cache.has(key)) return cache.get(key);
+    const promise = (async () => {
+      const response = await fetch(url, { headers: { "X-Auth-Token": token() } });
+      if (!response.ok) throw new Error("图片加载失败");
+      const blob = await response.blob();
+      return URL.createObjectURL(blob);
+    })();
+    cache.set(key, promise);
+    promise.catch(() => cache.delete(key));
+    return promise;
+  }
+
+  function thumbUrl(path, size = 44) {
+    return cachedImage(
+      state.thumbCache,
+      `/api/thumb?size=${encodeURIComponent(size)}&path=${encodeURIComponent(path)}`,
+      `t${size}:${path}`
+    );
+  }
+
+  function rawUrl(path) {
+    return cachedImage(
+      state.rawCache,
+      `/api/raw?path=${encodeURIComponent(path)}`,
+      `r:${path}`
+    );
+  }
+
+  async function hydrateThumbs(root) {
+    if (!root) return;
+    const images = Array.from(root.querySelectorAll("img[data-thumb]"));
+    await Promise.all(
+      images.map(async (img) => {
+        const path = img.getAttribute("data-thumb");
+        try {
+          img.src = await thumbUrl(path, 44);
+        } catch (_) {
+          img.removeAttribute("data-thumb");
+          img.classList.add("is-missing");
+          img.alt = "图片不存在";
+        }
+      })
+    );
+  }
+
+  /* ---------- 行操作 ---------- */
+
+  function addRows(count) {
+    if (state.rows.length + count > MAX_ROWS) {
+      toast(`最多 ${MAX_ROWS} 行`, "error");
+      return;
+    }
+    const seed = state.rows[state.rows.length - 1] || {};
+    const created = [];
+    for (let index = 0; index < count; index += 1) {
+      const row = makeRow({
+        model: seed.model,
+        ratio: seed.ratio,
+        size: seed.size,
+      });
+      state.rows.push(row);
+      state.newRowIds.add(row.id);
+      created.push(row);
+    }
+    if (created.length) state.focusRowId = created[0].id;
+    state.activeRowId = created[0] ? created[0].id : state.activeRowId;
+    saveRows();
+    render();
+    updateFooter();
+  }
+
+  function duplicateRows(rows) {
+    if (!rows.length) return;
+    if (state.rows.length + rows.length > MAX_ROWS) {
+      toast(`最多 ${MAX_ROWS} 行`, "error");
+      return;
+    }
+    const created = [];
+    rows.forEach((row) => {
+      const copy = makeRow({
+        model: row.model,
+        ratio: row.ratio,
+        size: row.size,
+        count: row.count,
+        prompt: row.prompt,
+        refs: row.refs,
+      });
+      const index = state.rows.findIndex((item) => item.id === row.id);
+      state.rows.splice(index + 1, 0, copy);
+      state.newRowIds.add(copy.id);
+      created.push(copy);
+    });
+    state.selected = new Set(created.map((row) => row.id));
+    saveRows();
+    render();
+  }
+
+  function deleteRows(rows) {
+    if (!rows.length) return;
+    const blocked = rows.filter(rowIsActive);
+    const removable = rows.filter((row) => !rowIsActive(row));
+    if (!removable.length) {
+      toast("正在生成的行不能删除", "error");
+      return;
+    }
+    const ids = new Set(removable.map((row) => row.id));
+    state.rows = state.rows.filter((row) => !ids.has(row.id));
+    ids.forEach((id) => state.selected.delete(id));
+    saveRows();
+    render();
+    if (blocked.length) toast(`已删除 ${removable.length} 行，${blocked.length} 行正在生成未删除`, "error");
+    else toast(`已删除 ${removable.length} 行`);
+  }
+
+  function clearByStatus(status) {
+    const target = state.rows.filter((row) => row.status === status);
+    if (!target.length) return;
+    if (isJobRunning()) {
+      toast("任务运行中，完成后再清空状态", "error");
+      return;
+    }
+    target.forEach((row) => {
+      row.status = "ready";
+      row.message = "";
+      row.jobId = "";
+      row.outputs = [];
+    });
+    saveRows();
+    render();
+    toast(
+      status === "success"
+        ? `已清空 ${target.length} 行成功状态，可重新提交`
+        : `已清空 ${target.length} 行失败状态，可重新提交`
+    );
+  }
+
+  function clearAll() {
+    if (isJobRunning()) {
+      toast("任务正在运行，完成后再清空", "error");
+      return;
+    }
+    if (!state.clearArmed) {
+      state.clearArmed = true;
+      if (el.clear) el.clear.classList.add("is-arming");
+      if (el.clearLabel) el.clearLabel.textContent = "确认清空？";
+      clearTimeout(state.clearTimer);
+      state.clearTimer = setTimeout(() => {
+        state.clearArmed = false;
+        if (el.clear) el.clear.classList.remove("is-arming");
+        if (el.clearLabel) el.clearLabel.textContent = "清空";
+      }, 3500);
+      return;
+    }
+    state.clearArmed = false;
+    clearTimeout(state.clearTimer);
+    if (el.clear) el.clear.classList.remove("is-arming");
+    if (el.clearLabel) el.clearLabel.textContent = "清空";
+    state.rows = [];
+    state.selected.clear();
+    state.jobId = null;
+    state.jobStatus = "";
+    stopPolling();
+    saveRows();
+    render();
+    toast("已清空所有行");
+  }
+
+  function removeRef(row, index) {
+    row.refs.splice(index, 1);
+    saveRows();
+    render();
+  }
+
+  function clearRefs(row) {
+    row.refs = [];
+    saveRows();
+    render();
+  }
+
+  function setCount(row, next) {
+    row.count = clampCount(next);
+    saveRows();
+    const tr = el.rows.querySelector(`tr[data-row-id="${CSS.escape(row.id)}"]`);
+    if (tr) {
+      const input = tr.querySelector('[data-role="count"]');
+      if (input) input.value = String(row.count);
+      const dec = tr.querySelector('[data-act="count-dec"]');
+      const inc = tr.querySelector('[data-act="count-inc"]');
+      if (dec) dec.disabled = row.count <= 1;
+      if (inc) inc.disabled = row.count >= MAX_COUNT;
+    }
+    updateToolbar();
+    updateFooter();
+  }
+
+  function setModel(row, modelId) {
+    if (!state.models.some((item) => item.id === modelId)) return;
+    row.model = modelId;
+    const ratios = ratiosOf(modelId);
+    if (!ratios.includes(row.ratio)) row.ratio = ratios.includes("9:16") ? "9:16" : ratios[0];
+    const sizes = sizesOf(modelId);
+    row.size = sizes.length ? (sizes.includes(row.size) ? row.size : sizes[0]) : "";
+    saveRows();
+    render();
+  }
+
+  /* ---------- 参考图：上传 / 拖拽 / 粘贴 / 路径 ---------- */
+
+  function fileToDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("读取图片失败"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function addFiles(row, files) {
+    if (!row) return;
+    const images = Array.from(files || []).filter((file) => String(file.type || "").startsWith("image/"));
+    if (!images.length) {
+      toast("只支持图片文件", "error");
+      return;
+    }
+    const room = MAX_REFS - row.refs.length;
+    if (room <= 0) {
+      toast(`每行最多 ${MAX_REFS} 张参考图`, "error");
+      return;
+    }
+    state.refBusyRowId = row.id;
+    render();
+    let added = 0;
+    try {
+      for (const file of images.slice(0, room)) {
+        if (file.size > MAX_FILE_BYTES) {
+          toast(`${file.name} 超过 25MB，已跳过`, "error");
+          continue;
+        }
+        const dataUrl = await fileToDataUrl(file);
+        const response = await bhApi("/api/uploads", {
+          method: "POST",
+          body: JSON.stringify({ name: file.name, data_url: dataUrl }),
+        });
+        const data = response && response.data;
+        if (!data || !data.path) continue;
+        if (row.refs.some((ref) => ref.path === data.path)) continue;
+        row.refs.push({ path: data.path, name: data.name || basename(data.path) });
+        added += 1;
+      }
+      if (added) toast(`已添加 ${added} 张参考图`);
+    } catch (err) {
+      toast(err.message || String(err), "error");
+    } finally {
+      state.refBusyRowId = "";
+      saveRows();
+      render();
+    }
+  }
+
+  function addPathRef(row, rawPath) {
+    const path = String(rawPath || "").trim();
+    if (!path) {
+      toast("请填写图片路径", "error");
+      return;
+    }
+    const absolute = /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith("\\\\") || path.startsWith("/");
+    if (!absolute) {
+      toast("请填写完整路径（例如 D:\\商品图\\1.png）", "error");
+      return;
+    }
+    if (!/\.(png|jpe?g|webp|bmp)$/i.test(path)) {
+      toast("只支持 png / jpg / webp / bmp 图片", "error");
+      return;
+    }
+    if (row.refs.length >= MAX_REFS) {
+      toast(`每行最多 ${MAX_REFS} 张参考图`, "error");
+      return;
+    }
+    if (row.refs.some((ref) => ref.path === path)) {
+      toast("这张图已经在本行里了");
+      return;
+    }
+    row.refs.push({ path, name: basename(path) });
+    state.pathRowId = "";
+    saveRows();
+    render();
+  }
+
+  function handlePaste(event) {
+    if (currentView() !== "baihuo") return;
+    const files = Array.from((event.clipboardData && event.clipboardData.files) || []).filter((file) =>
+      String(file.type || "").startsWith("image/")
+    );
+    if (!files.length) return;
+    const row =
+      state.rows.find((item) => item.id === state.activeRowId) ||
+      state.rows[state.rows.length - 1];
+    if (!row) {
+      toast("先新增一行，再粘贴图片", "error");
+      return;
+    }
+    event.preventDefault();
+    addFiles(row, files);
+  }
+
+  /* ---------- 画廊 / 已用图片 ---------- */
+
+  async function openPicker(rowId, mode) {
+    const row = state.rows.find((item) => item.id === rowId);
+    if (!row) return;
+    state.picker = { rowId, mode };
+    const modal = $("bh-picker");
+    const title = $("bh-picker-title");
+    const note = $("bh-picker-note");
+    const grid = $("bh-picker-grid");
+    if (!modal || !grid) return;
+    if (title) title.textContent = mode === "used" ? "已用图片" : "画廊选图";
+    if (note) {
+      note.textContent = mode === "used"
+        ? "当前表格里已经用过的图片，点一下加入本行"
+        : "最近上传的参考图，点一下加入本行";
+    }
+    grid.innerHTML = `<div class="bh-picker-empty">正在加载…</div>`;
+    openModal(modal, $("bh-picker-close"));
+    updatePickerStatus();
+    refreshIcons();
+
+    try {
+      let items = [];
+      if (mode === "used") {
+        const seen = new Map();
+        state.rows.forEach((item) => {
+          item.refs.forEach((ref) => {
+            if (!seen.has(ref.path)) seen.set(ref.path, ref);
+          });
+        });
+        items = Array.from(seen.values());
+      } else {
+        const response = await bhApi("/api/uploads/recent?limit=60");
+        items = (response && response.data) || [];
+      }
+      renderPickerItems(items);
+    } catch (err) {
+      grid.innerHTML = `<div class="bh-picker-empty">${escapeHtml(err.message || "加载失败")}</div>`;
+    }
+  }
+
+  function renderPickerItems(items) {
+    const grid = $("bh-picker-grid");
+    const row = state.rows.find((item) => item.id === state.picker.rowId);
+    if (!grid || !row) return;
+    const existing = new Set(row.refs.map((ref) => ref.path));
+    const usable = items.filter((item) => item && item.path);
+    if (!usable.length) {
+      grid.innerHTML = `<div class="bh-picker-empty">${
+        state.picker.mode === "used" ? "表格里还没有用过图片" : "还没有上传过图片，先在任意一行点「上传」"
+      }</div>`;
+      updatePickerStatus();
+      return;
+    }
+    grid.innerHTML = usable
+      .map((item) => {
+        const added = existing.has(item.path);
+        return `<button class="bh-picker-item${added ? " is-added" : ""}" type="button" data-path="${escapeHtml(item.path)}" data-name="${escapeHtml(item.name || basename(item.path))}"${added ? " disabled" : ""} title="${escapeHtml(item.path)}">
+          <img src="${BLANK_IMG}" data-thumb="${escapeHtml(item.path)}" alt="" loading="lazy" />
+          <span>${escapeHtml(item.name || basename(item.path))}</span>
+          ${added ? `<span class="bh-picker-check" aria-hidden="true"><i data-lucide="check"></i></span>` : ""}
+        </button>`;
+      })
+      .join("");
+    hydrateThumbs(grid);
+    updatePickerStatus();
+    refreshIcons();
+  }
+
+  function updatePickerStatus() {
+    const node = $("bh-picker-status");
+    const row = state.rows.find((item) => item.id === state.picker.rowId);
+    if (!node || !row) return;
+    node.textContent = `本行 ${row.refs.length}/${MAX_REFS} 张`;
+  }
+
+  function openModal(node, focusNode) {
+    if (!node) return;
+    state.lastFocused = document.activeElement;
+    node.classList.remove("hidden");
+    node.setAttribute("aria-hidden", "false");
+    requestAnimationFrame(() => {
+      if (focusNode) focusNode.focus();
+    });
+  }
+
+  function closeModal(node) {
+    if (!node) return;
+    node.classList.add("hidden");
+    node.setAttribute("aria-hidden", "true");
+    const last = state.lastFocused;
+    state.lastFocused = null;
+    if (last instanceof HTMLElement && document.contains(last)) last.focus();
+  }
+
+  function closePicker() {
+    closeModal($("bh-picker"));
+    state.picker = { mode: "", rowId: "" };
+  }
+
+  async function pickImage(button) {
+    const row = state.rows.find((item) => item.id === state.picker.rowId);
+    if (!row) return;
+    const path = button.getAttribute("data-path");
+    const name = button.getAttribute("data-name") || basename(path);
+    if (!path) return;
+    if (row.refs.length >= MAX_REFS) {
+      toast(`每行最多 ${MAX_REFS} 张参考图`, "error");
+      return;
+    }
+    if (row.refs.some((ref) => ref.path === path)) return;
+    row.refs.push({ path, name });
+    saveRows();
+    button.classList.add("is-added");
+    button.disabled = true;
+    if (!button.querySelector(".bh-picker-check")) {
+      const badge = document.createElement("span");
+      badge.className = "bh-picker-check";
+      badge.setAttribute("aria-hidden", "true");
+      badge.innerHTML = '<i data-lucide="check"></i>';
+      button.appendChild(badge);
+    }
+    updatePickerStatus();
+    refreshIcons();
+    const tr = el.rows.querySelector(`tr[data-row-id="${CSS.escape(row.id)}"]`);
+    if (tr) {
+      const refsCell = tr.querySelector(".bh-cell-refs");
+      if (refsCell) refsCell.innerHTML = refsHtml(row);
+      hydrateThumbs(refsCell);
+    }
+    updateFooter();
+    updateToolbar();
+  }
+
+  /* ---------- 结果 ---------- */
+
+  function openResults(rowId) {
+    const row = state.rows.find((item) => item.id === rowId);
+    const modal = $("bh-results");
+    const grid = $("bh-results-grid");
+    const note = $("bh-results-note");
+    if (!row || !modal || !grid) return;
+    state.resultsRowId = rowId;
+    const index = state.rows.indexOf(row);
+    const title = $("bh-results-title");
+    if (title) title.textContent = `第 ${index + 1} 行 · 生成结果`;
+    if (note) note.textContent = `${row.outputs.length} 张 · 提示词 ${shorten(row.prompt || "（空）", 40)}`;
+    // 一张结果不该撑出整屏宽的空白，多张结果再逐步加宽
+    const card = modal.querySelector(".modal-card");
+    if (card) {
+      const width = Math.max(420, Math.min(920, 60 + row.outputs.length * 230));
+      card.style.width = `min(${width}px, 100%)`;
+    }
+    grid.innerHTML = row.outputs.length
+      ? row.outputs
+          .map(
+            (item) => `<div class="bh-result-item">
+              <button class="bh-result-thumb" type="button" data-result-path="${escapeHtml(item.path)}" data-result-name="${escapeHtml(item.name)}" title="查看大图">
+                <img src="${BLANK_IMG}" data-thumb="${escapeHtml(item.path)}" alt="${escapeHtml(item.name)}" loading="lazy" />
+              </button>
+              <div class="bh-result-meta">
+                <span class="bh-result-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</span>
+                <button class="bh-result-download" type="button" data-download-path="${escapeHtml(item.path)}" data-download-name="${escapeHtml(item.name)}">下载</button>
+              </div>
+            </div>`
+          )
+          .join("")
+      : `<div class="bh-results-empty">这一行还没有生成结果</div>`;
+    openModal(modal, $("bh-results-close"));
+    hydrateResultThumbs();
+    refreshIcons();
+  }
+
+  async function hydrateResultThumbs() {
+    const grid = $("bh-results-grid");
+    if (!grid) return;
+    const images = Array.from(grid.querySelectorAll("img[data-thumb]"));
+    await Promise.all(
+      images.map(async (img) => {
+        try {
+          img.src = await thumbUrl(img.getAttribute("data-thumb"), 360);
+        } catch (_) {
+          img.alt = "结果图片加载失败";
+          img.style.opacity = "0.35";
+        }
+      })
+    );
+  }
+
+  function closeResults() {
+    closeModal($("bh-results"));
+    state.resultsRowId = "";
+  }
+
+  async function previewResult(path, name) {
+    try {
+      const url = await rawUrl(path);
+      if (typeof window.openLightbox === "function") {
+        window.openLightbox(url, name);
+      } else {
+        window.open(url, "_blank");
+      }
+    } catch (err) {
+      toast(err.message || "图片打开失败", "error");
+    }
+  }
+
+  async function downloadResult(path, name) {
+    try {
+      const url = await rawUrl(path);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = name || basename(path);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (err) {
+      toast(err.message || "下载失败", "error");
+    }
+  }
+
+  /* ---------- 提交 / 轮询 ---------- */
+
+  async function submitRows() {
+    if (state.submitting) return;
+    if (isJobRunning()) {
+      toast("已有任务正在运行，请等待完成或先取消", "error");
+      return;
+    }
+    const target = readyRows();
+    if (!target.length) {
+      toast("没有可提交的行：请先填写提示词", "error");
+      return;
+    }
+
+    state.submitting = true;
+    updateFooter();
+
+    const payload = {
+      output_dir: (state.settings && state.settings.output_dir) || "",
+      concurrency: (state.settings && state.settings.concurrency) || 6,
+      rows: target.map((row) => ({
+        key: row.id,
+        index: state.rows.indexOf(row),
+        model: row.model,
+        prompt: row.prompt.trim(),
+        aspect_ratio: row.ratio,
+        image_size: row.size || "",
+        count: row.count,
+        refs: row.refs.map((ref) => ({ path: ref.path })),
+      })),
+    };
+
+    try {
+      const response = await bhApi("/api/baihuo/submit", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      const job = response && response.data;
+      if (!job || !job.id) throw new Error("提交返回异常");
+      state.jobId = job.id;
+      state.jobStatus = job.status || "queued";
+      state.lastSig = job.sig || "";
+      target.forEach((row) => {
+        row.status = "submitting";
+        row.message = "已提交，等待生成";
+        row.jobId = job.id;
+        row.outputs = [];
+      });
+      saveRows();
+      render();
+      const submitted = job.total || willGenerate();
+      toast(`已提交 ${submitted} 张，开始生成`, "success");
+      announce(`已提交 ${submitted} 张，正在生成`);
+      startPolling();
+    } catch (err) {
+      toast(err.message || String(err), "error");
+    } finally {
+      state.submitting = false;
+      updateFooter();
+    }
+  }
+
+  function applyJob(job) {
+    if (!job || !job.id) return;
+    state.jobId = job.id;
+    state.jobStatus = job.status || state.jobStatus;
+    if (job.sig) state.lastSig = job.sig;
+    state.jobCounts = {
+      success: Number(job.success || 0),
+      failed: Number(job.failed || 0),
+      total: Number(job.total || 0),
+    };
+
+    const groups = new Map();
+    (job.tasks || []).forEach((task) => {
+      if (!task || !task.row_key) return;
+      if (!groups.has(task.row_key)) groups.set(task.row_key, []);
+      groups.get(task.row_key).push(task);
+    });
+
+    state.rows.forEach((row) => {
+      // 只回填本次任务真正提交过的行：清空成功/失败后行会脱离任务，
+      // 刷新页面时不能又被旧任务改回成功
+      if (row.jobId !== job.id) return;
+      const tasks = groups.get(row.id);
+      if (!tasks || !tasks.length) return;
+      const total = tasks.length;
+      const success = tasks.filter((item) => item.status === "success").length;
+      const failed = tasks.filter((item) => item.status === "failed").length;
+      const cancelled = tasks.filter((item) => item.status === "cancelled").length;
+      const active = total - success - failed - cancelled;
+      const outputs = tasks
+        .filter((item) => item.status === "success" && item.output_path)
+        .map((item) => ({
+          path: item.output_path,
+          name: basename(item.output_path),
+          url: item.result_url || "",
+        }));
+
+      let status = row.status;
+      let message = "";
+      if (active > 0) {
+        const generating = tasks.some((item) => ["processing", "downloading"].includes(item.status));
+        status = generating ? "generating" : "submitting";
+        message = success > 0 ? `已完成 ${success}/${total} 张` : "等待上游生成";
+      } else if (success === total) {
+        status = "success";
+        message = "";
+      } else if (failed > 0) {
+        status = "failed";
+        message = tasks.find((item) => item.status === "failed")?.message || `${failed}/${total} 张失败`;
+      } else if (cancelled === total) {
+        status = "cancelled";
+        message = "已取消";
+      } else if (success > 0) {
+        status = "failed";
+        message = `成功 ${success}，失败 ${failed}，取消 ${cancelled}`;
+      }
+
+      row.status = status;
+      row.message = message;
+      row.outputs = outputs;
+      row.jobId = job.id;
+    });
+
+    saveRows();
+    // 只更新状态列，避免打断正在输入的提示词
+    state.rows.forEach((row) => {
+      if (groups.has(row.id)) renderRowStatus(row);
+    });
+    updateToolbar();
+    updateFooter();
+    refreshIcons();
+
+    if (["completed", "failed", "cancelled"].includes(state.jobStatus)) {
+      stopPolling();
+      const counts = state.jobCounts;
+      if (state.jobStatus === "cancelled") {
+        toast("任务已取消");
+        announce("任务已取消");
+      } else {
+        toast(
+          `任务结束：成功 ${counts.success} 张，失败 ${counts.failed} 张`,
+          counts.failed ? "error" : "success"
+        );
+        announce(`任务结束：成功 ${counts.success} 张，失败 ${counts.failed} 张`);
+      }
+      fetchCredit();
+      updateToolbar();
+      updateFooter();
+    }
+  }
+
+  function startPolling() {
+    stopPolling();
+    state.pollTimer = setInterval(pollJob, 1800);
+    pollJob();
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    state.pollInFlight = false;
+  }
+
+  async function pollJob() {
+    if (!state.jobId || state.pollInFlight) return;
+    if (currentView() !== "baihuo") return;
+    state.pollInFlight = true;
+    try {
+      const sig = encodeURIComponent(state.lastSig || "");
+      const response = await bhApi(`/api/jobs/${state.jobId}?sig=${sig}`);
+      const data = response && response.data;
+      if (!data) return;
+      if (data.unchanged) {
+        state.lastSig = data.sig || state.lastSig;
+        return;
+      }
+      applyJob(data);
+    } catch (err) {
+      if (String(err.message || "").includes("任务不存在")) {
+        stopPolling();
+        state.jobId = null;
+        toast("任务记录已被清理", "error");
+      }
+    } finally {
+      state.pollInFlight = false;
+    }
+  }
+
+  async function restoreJob() {
+    if (!state.jobId) return;
+    try {
+      const response = await bhApi(`/api/jobs/${state.jobId}`);
+      applyJob(response.data);
+      if (isJobRunning()) startPolling();
+    } catch (err) {
+      if (String(err.message || "").includes("任务不存在")) {
+        state.jobId = null;
+        saveRows();
+      }
+    }
+  }
+
+  async function cancelJob() {
+    if (!state.jobId) return;
+    try {
+      const response = await bhApi(`/api/jobs/${state.jobId}/cancel`, { method: "POST" });
+      applyJob(response.data);
+      toast("已发送取消请求");
+    } catch (err) {
+      toast(err.message || String(err), "error");
+    }
+  }
+
+  /* ---------- 数据加载 ---------- */
+
+  async function loadMeta() {
+    try {
+      const response = await bhApi("/api/options", { timeoutMs: 8000 });
+      const models = response && response.data && response.data.models;
+      if (Array.isArray(models) && models.length) state.models = models;
+    } catch (_) {
+      state.models = FALLBACK_MODELS;
+    }
+  }
+
+  async function loadSettings() {
+    try {
+      const response = await bhApi("/api/settings", { timeoutMs: 8000 });
+      state.settings = response && response.data ? response.data : null;
+    } catch (_) {
+      state.settings = null;
+    }
+  }
+
+  async function loadPrices() {
+    try {
+      const response = await bhApi("/api/model-prices", { timeoutMs: 8000 });
+      const prices = response && response.data && response.data.prices;
+      if (prices && typeof prices === "object") state.prices = prices;
+    } catch (_) {
+      state.prices = {};
+    }
+    updateFooter();
+  }
+
+  async function fetchCredit() {
+    try {
+      const response = await bhApi("/api/credit", { timeoutMs: 8000 });
+      const source = response && response.data;
+      const raw = source && typeof source === "object"
+        ? (source.remainingTotal ?? source.remaining_total ?? source.remaining ?? source.balance ?? source.credit ?? source.total)
+        : source;
+      const numeric = Number(raw);
+      state.credit = Number.isFinite(numeric) ? numeric : null;
+    } catch (_) {
+      state.credit = null;
+    }
+    updateFooter();
+  }
+
+  /* ---------- 初始化 ---------- */
+
+  function bindUi() {
+    if (state.listenersBound) return;
+    state.listenersBound = true;
+
+    if (el.add1) el.add1.addEventListener("click", () => addRows(1));
+    if (el.add5) el.add5.addEventListener("click", () => addRows(5));
+    const emptyAdd = $("bh-empty-add");
+    if (emptyAdd) emptyAdd.addEventListener("click", () => addRows(1));
+    if (el.duplicate) el.duplicate.addEventListener("click", () => duplicateRows(selectedRows()));
+    if (el.deleteSelected) el.deleteSelected.addEventListener("click", () => deleteRows(selectedRows()));
+    if (el.clear) el.clear.addEventListener("click", clearAll);
+    if (el.clearSuccess) el.clearSuccess.addEventListener("click", () => clearByStatus("success"));
+    if (el.clearFailed) el.clearFailed.addEventListener("click", () => clearByStatus("failed"));
+    if (el.checkAll) {
+      el.checkAll.addEventListener("change", () => {
+        if (el.checkAll.checked) {
+          state.rows.forEach((row) => state.selected.add(row.id));
+        } else {
+          state.selected.clear();
+        }
+        render();
+      });
+    }
+    if (el.submit) el.submit.addEventListener("click", submitRows);
+    if (el.cancel) el.cancel.addEventListener("click", cancelJob);
+    const openSettings = $("bh-open-settings");
+    if (openSettings) {
+      openSettings.addEventListener("click", () => {
+        if (typeof window.openSettings === "function") {
+          window.openSettings();
+        } else {
+          const button = document.getElementById("btn-open-settings");
+          if (button) button.click();
+        }
+      });
+    }
+
+    if (el.fileInput) {
+      el.fileInput.addEventListener("change", () => {
+        const row = state.rows.find((item) => item.id === state.uploadRowId);
+        // FileList 是活对象：先把文件取出来，再清空 input，否则会读成空列表
+        const files = Array.from(el.fileInput.files || []);
+        el.fileInput.value = "";
+        if (row && files.length) addFiles(row, files);
+      });
+    }
+
+    if (el.rows) {
+      el.rows.addEventListener("click", onRowClick);
+      el.rows.addEventListener("change", onRowChange);
+      el.rows.addEventListener("input", onRowInput);
+      el.rows.addEventListener("focusin", onRowFocusIn);
+      el.rows.addEventListener("keydown", onRowKeyDown);
+      el.rows.addEventListener("dragover", onDragOver);
+      el.rows.addEventListener("dragleave", onDragLeave);
+      el.rows.addEventListener("drop", onDrop);
+    }
+
+    document.addEventListener("paste", handlePaste);
+
+    // 拖到行内任意位置都算这一行的参考图；拖到面板空白处给明确提示，
+    // 免得浏览器直接把图片当页面打开、把当前表格冲掉
+    const panel = document.querySelector(".bh-panel");
+    if (panel) {
+      panel.addEventListener("dragover", (event) => {
+        if (hasFiles(event)) event.preventDefault();
+      });
+      panel.addEventListener("drop", (event) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        if (!event.target.closest("tr[data-row-id]")) {
+          toast("把图片拖到某一行上，会加进该行的参考图", "error");
+        }
+      });
+    }
+
+    const picker = $("bh-picker");
+    if (picker) {
+      picker.addEventListener("click", (event) => {
+        if (event.target === picker) closePicker();
+      });
+      const close = $("bh-picker-close");
+      if (close) close.addEventListener("click", closePicker);
+      const done = $("bh-picker-done");
+      if (done) done.addEventListener("click", () => {
+        closePicker();
+        render();
+      });
+      const grid = $("bh-picker-grid");
+      if (grid) {
+        grid.addEventListener("click", (event) => {
+          const button = event.target.closest(".bh-picker-item");
+          if (button && !button.disabled) pickImage(button);
+        });
+      }
+    }
+
+    const results = $("bh-results");
+    if (results) {
+      results.addEventListener("click", (event) => {
+        if (event.target === results) closeResults();
+        const thumb = event.target.closest("[data-result-path]");
+        if (thumb) {
+          previewResult(thumb.getAttribute("data-result-path"), thumb.getAttribute("data-result-name") || "");
+          return;
+        }
+        const download = event.target.closest("[data-download-path]");
+        if (download) {
+          downloadResult(download.getAttribute("data-download-path"), download.getAttribute("data-download-name") || "");
+        }
+      });
+      const close = $("bh-results-close");
+      if (close) close.addEventListener("click", closeResults);
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (currentView() !== "baihuo") return;
+      const picker = $("bh-picker");
+      const results = $("bh-results");
+      const openModalNode = picker && !picker.classList.contains("hidden")
+        ? picker
+        : (results && !results.classList.contains("hidden") ? results : null);
+
+      if (event.key === "Escape") {
+        if (openModalNode === picker) {
+          closePicker();
+          return;
+        }
+        if (openModalNode === results) closeResults();
+        return;
+      }
+
+      if (event.key !== "Tab" || !openModalNode) return;
+      const focusable = Array.from(
+        openModalNode.querySelectorAll(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+        )
+      );
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+  }
+
+  function rowFromEvent(event) {
+    const tr = event.target.closest("tr[data-row-id]");
+    if (!tr) return null;
+    return state.rows.find((row) => row.id === tr.getAttribute("data-row-id")) || null;
+  }
+
+  function onRowClick(event) {
+    if (event.target.closest('[data-act="add-row"]')) {
+      addRows(1);
+      return;
+    }
+    const row = rowFromEvent(event);
+    if (!row) return;
+    const action = event.target.closest("[data-act]");
+    if (!action) return;
+    const act = action.getAttribute("data-act");
+    if (act === "remove-ref") {
+      removeRef(row, Number(action.getAttribute("data-ref-index")));
+      return;
+    }
+    if (act === "upload") {
+      state.uploadRowId = row.id;
+      if (el.fileInput) el.fileInput.click();
+      return;
+    }
+    if (act === "gallery") {
+      openPicker(row.id, "gallery");
+      return;
+    }
+    if (act === "used") {
+      openPicker(row.id, "used");
+      return;
+    }
+    if (act === "path") {
+      state.pathRowId = row.id;
+      render();
+      const input = el.rows.querySelector(`tr[data-row-id="${CSS.escape(row.id)}"] [data-role="ref-path"]`);
+      if (input) input.focus();
+      return;
+    }
+    if (act === "path-cancel") {
+      state.pathRowId = "";
+      render();
+      return;
+    }
+    if (act === "path-confirm") {
+      const tr = el.rows.querySelector(`tr[data-row-id="${CSS.escape(row.id)}"]`);
+      const input = tr && tr.querySelector('[data-role="ref-path"]');
+      addPathRef(row, input ? input.value : "");
+      return;
+    }
+    if (act === "clear-refs") {
+      clearRefs(row);
+      return;
+    }
+    if (act === "count-dec") {
+      setCount(row, row.count - 1);
+      return;
+    }
+    if (act === "count-inc") {
+      setCount(row, row.count + 1);
+      return;
+    }
+    if (act === "duplicate") {
+      duplicateRows([row]);
+      return;
+    }
+    if (act === "delete") {
+      deleteRows([row]);
+      return;
+    }
+    if (act === "results") {
+      openResults(row.id);
+    }
+  }
+
+  function onRowChange(event) {
+    const row = rowFromEvent(event);
+    if (!row) return;
+    const role = event.target.getAttribute("data-role");
+    if (role === "select") {
+      if (event.target.checked) state.selected.add(row.id);
+      else state.selected.delete(row.id);
+      const tr = event.target.closest("tr");
+      if (tr) tr.classList.toggle("is-selected", event.target.checked);
+      updateToolbar();
+      return;
+    }
+    if (role === "provider") {
+      const provider = event.target.value;
+      const list = modelsOf(provider);
+      if (list.length) setModel(row, list[0].id);
+      return;
+    }
+    if (role === "version") {
+      setModel(row, event.target.value);
+      return;
+    }
+    if (role === "ratio") {
+      row.ratio = event.target.value;
+      saveRows();
+      updateFooter();
+      return;
+    }
+    if (role === "size") {
+      row.size = event.target.value;
+      saveRows();
+      return;
+    }
+    if (role === "count") {
+      setCount(row, event.target.value);
+    }
+  }
+
+  function onRowInput(event) {
+    const row = rowFromEvent(event);
+    if (!row) return;
+    const role = event.target.getAttribute("data-role");
+    if (role === "prompt") {
+      const hadPrompt = !!row.prompt.trim();
+      row.prompt = event.target.value;
+      const hasPrompt = !!row.prompt.trim();
+      autoGrow(event.target);
+      saveRows();
+      updateToolbar();
+      updateFooter();
+      if (hadPrompt !== hasPrompt) updateStatusCell(row);
+      return;
+    }
+    if (role === "count") {
+      // 输入过程中不立即改值，失焦时再收起非法数字
+      const value = Number(event.target.value);
+      if (Number.isFinite(value) && value >= 1 && value <= MAX_COUNT) {
+        row.count = Math.round(value);
+        saveRows();
+        updateToolbar();
+        updateFooter();
+      }
+    }
+  }
+
+  function onRowFocusIn(event) {
+    const row = rowFromEvent(event);
+    if (row) state.activeRowId = row.id;
+  }
+
+  function onRowKeyDown(event) {
+    const row = rowFromEvent(event);
+    if (!row) return;
+    const role = event.target.getAttribute("data-role");
+    if (role === "count" && event.key === "Enter") {
+      setCount(row, event.target.value);
+      event.target.blur();
+      return;
+    }
+    if (role === "count" && event.key === "Escape") {
+      event.target.value = String(row.count);
+      event.target.blur();
+      return;
+    }
+    if (role === "count" && event.target.value === "" && event.key === "Backspace") {
+      event.preventDefault();
+      return;
+    }
+    if (role === "ref-path" && event.key === "Enter") {
+      event.preventDefault();
+      addPathRef(row, event.target.value);
+    }
+    if (role === "ref-path" && event.key === "Escape") {
+      state.pathRowId = "";
+      render();
+    }
+  }
+
+  function hasFiles(event) {
+    const types = event.dataTransfer && event.dataTransfer.types;
+    if (!types) return false;
+    return Array.from(types).includes("Files");
+  }
+
+  function dropTarget(event) {
+    const cell = event.target.closest(".bh-refs");
+    if (cell) return { cell, rowId: cell.getAttribute("data-drop-row") };
+    const tr = event.target.closest("tr[data-row-id]");
+    if (!tr) return null;
+    const refsCell = tr.querySelector(".bh-refs");
+    return refsCell ? { cell: refsCell, rowId: tr.getAttribute("data-row-id") } : null;
+  }
+
+  function onDragOver(event) {
+    if (!hasFiles(event)) return;
+    const target = dropTarget(event);
+    if (!target) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    target.cell.classList.add("is-drop");
+  }
+
+  function onDragLeave(event) {
+    const target = dropTarget(event);
+    if (!target) return;
+    if (target.cell.contains(event.relatedTarget)) return;
+    target.cell.classList.remove("is-drop");
+  }
+
+  function onDrop(event) {
+    if (!hasFiles(event)) return;
+    const target = dropTarget(event);
+    if (!target) return;
+    event.preventDefault();
+    target.cell.classList.remove("is-drop");
+    const row = state.rows.find((item) => item.id === target.rowId);
+    if (!row) return;
+    const files = event.dataTransfer && event.dataTransfer.files;
+    if (files && files.length) addFiles(row, files);
+  }
+
+  function autoGrow(textarea) {
+    textarea.style.height = "auto";
+    const next = Math.max(76, Math.min(textarea.scrollHeight, 112));
+    textarea.style.height = `${next}px`;
+  }
+
+  async function initBaihuo() {
+    if (state.initialized) return;
+    if (state.initPromise) return state.initPromise;
+    state.initPromise = (async () => {
+      bindUi();
+      const stored = loadStored();
+      state.rows = stored.rows || [makeRow(), makeRow(), makeRow()];
+      state.jobId = stored.jobId || null;
+      render();
+      await Promise.allSettled([loadMeta(), loadSettings()]);
+      // 模型列表可能刚刚换成新的，兜底修正行内模型与比例
+      state.rows = state.rows.map((row) =>
+        makeRow({
+          ...row,
+          model: state.models.some((item) => item.id === row.model) ? row.model : defaultModel(),
+        })
+      );
+      render();
+      // 价格和余额都不该挡住界面：上游偶尔十几秒才回，后台补齐即可
+      loadPrices();
+      fetchCredit();
+      if (state.jobId) await restoreJob();
+      state.initialized = true;
+      document.querySelectorAll(".bh-prompt").forEach(autoGrow);
+      refreshIcons();
+    })();
+    return state.initPromise;
+  }
+
+  /* ---------- 路由 ---------- */
+
+  function applyRoute() {
+    const view = currentView();
+    const batch = $("view-batch");
+    const baihuo = $("view-baihuo");
+    if (batch) batch.hidden = view === "baihuo";
+    if (baihuo) baihuo.hidden = view !== "baihuo";
+    document.querySelectorAll(".app-nav-tab").forEach((tab) => {
+      const active = tab.getAttribute("data-nav") === view;
+      tab.classList.toggle("is-active", active);
+      if (active) tab.setAttribute("aria-current", "page");
+      else tab.removeAttribute("aria-current");
+    });
+    document.title = view === "baihuo" ? "百货 · 批量出图" : "批量出图";
+    if (view === "baihuo") {
+      initBaihuo().then(() => {
+        refreshIcons();
+        updateFooter();
+      });
+    }
+    refreshIcons();
+  }
+
+  window.addEventListener("hashchange", applyRoute);
+  window.addEventListener("beforeunload", () => stopPolling());
+  window.addEventListener("DOMContentLoaded", () => {
+    applyRoute();
+    refreshIcons();
+  });
+
+  // 脚本位于 body 末尾，DOM 已就绪；仍按同一入口走一次，避免依赖 DOMContentLoaded 时机
+  applyRoute();
+
+  // 调试入口（与现有 app.js 风格一致，方便在控制台查看表格状态）
+  window.BaihuoPage = {
+    state,
+    render,
+    submitRows,
+    addRows,
+  };
+})();

@@ -7,6 +7,7 @@
     <!-- 由后端注入构建指纹，避免新版本首次打开时复用旧包的静态资源缓存。 -->
     <link rel="icon" href="/favicon.svg?v=%%ASSET_VERSION%%" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css?v=%%ASSET_VERSION%%" />
+    <link rel="stylesheet" href="/baihuo.css?v=%%ASSET_VERSION%%" />
     <script>
       // 由后端在渲染首页时替换。跨域页面读不到本页内容，因此拿不到该令牌。
       window.__APP_TOKEN__ = "%%APP_TOKEN%%";
@@ -39,7 +40,17 @@
             <p class="subtitle">本地批量 · 多提示词 · 自动归档</p>
           </div>
         </div>
-                <div class="credit-badge" id="credit-badge" title="积分余额">
+        <nav class="app-nav" aria-label="页面切换">
+          <a class="app-nav-tab is-active" href="#/batch" data-nav="batch" aria-current="page">
+            <i data-lucide="layout-grid"></i>
+            <span>批量出图</span>
+          </a>
+          <a class="app-nav-tab" href="#/baihuo" data-nav="baihuo">
+            <i data-lucide="store"></i>
+            <span>百货</span>
+          </a>
+        </nav>
+        <div class="credit-badge" id="credit-badge" title="积分余额">
           <i data-lucide="coins"></i>
           <div class="credit-info">
             <span class="credit-label">积分余额</span>
@@ -65,7 +76,7 @@
         </div>
       </header>
 
-      <main class="workspace">
+      <main class="workspace" id="view-batch">
         <section class="section config-section">
           <div class="section-head">
             <div>
@@ -259,7 +270,186 @@
           </div>
         </section>
       </main>
+
+      <main class="baihuo-view" id="view-baihuo" hidden>
+        <!--
+          百货 direction contract
+          THESIS: A dense row workbench where one row is one generation — the spreadsheet the
+          category usually replaces with a card gallery, which hides the batch.
+          OWN-WORLD: The incumbent surface's paper-white panels, hairline borders, 12px labels and
+          blue gradient action; the saturated header bar is the single committed field.
+          STORY: Scan six rows, read each model / prompt / reference set / count, edit in place,
+          submit, watch success arrive row by row, open results without leaving the table.
+          FIRST VIEWPORT: App tabs, then one card: toolbar, blue column header, six ~112px rows,
+          an add-row strip, and a footer whose primary CTA is the last thing on the right.
+          FORM: Row-table extension of the existing surface (structure 2 of the derived set),
+          pinned by the user's screenshot.
+          FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review,
+          the verdict, DESIGN.md, and every shipping raster carrying its provenance.
+        -->
+        <section class="bh-panel" aria-labelledby="bh-title">
+          <h1 class="sr-only" id="bh-title">百货批量出图</h1>
+
+          <div class="bh-toolbar">
+            <div class="bh-toolbar-group">
+              <button id="bh-add-1" class="bh-tool" type="button">
+                <i data-lucide="plus"></i>
+                <span>新增1行</span>
+              </button>
+              <button id="bh-add-5" class="bh-tool" type="button">
+                <i data-lucide="rows-3"></i>
+                <span>新增5行</span>
+              </button>
+            </div>
+            <span class="bh-tool-divider" aria-hidden="true"></span>
+            <div class="bh-toolbar-group">
+              <button id="bh-duplicate" class="bh-tool" type="button" disabled>
+                <i data-lucide="copy"></i>
+                <span>复制选中 (<b id="bh-selected-count">0</b>)</span>
+              </button>
+              <button id="bh-delete-selected" class="bh-tool danger" type="button" disabled>
+                <i data-lucide="trash-2"></i>
+                <span>批量删除 (<b id="bh-delete-count">0</b>)</span>
+              </button>
+              <button id="bh-clear" class="bh-tool" type="button">
+                <i data-lucide="eraser"></i>
+                <span id="bh-clear-label">清空</span>
+              </button>
+            </div>
+            <span class="bh-tool-divider" aria-hidden="true"></span>
+            <div class="bh-toolbar-group">
+              <button id="bh-clear-success" class="bh-tool ok" type="button" disabled>
+                <i data-lucide="circle-check"></i>
+                <span>清空成功 (<b id="bh-success-count">0</b>)</span>
+              </button>
+              <button id="bh-clear-failed" class="bh-tool danger" type="button" disabled>
+                <i data-lucide="circle-x"></i>
+                <span>清空失败 (<b id="bh-failed-count">0</b>)</span>
+              </button>
+            </div>
+            <p class="bh-summary" id="bh-summary">共 0 行 · 就绪 0 · 将生成 0 张</p>
+          </div>
+
+          <div class="bh-table-scroll" id="bh-table-scroll">
+            <table class="bh-table">
+              <colgroup>
+                <col class="bh-w-check" />
+                <col class="bh-w-index" />
+                <col class="bh-w-model" />
+                <col class="bh-w-version" />
+                <col class="bh-w-prompt" />
+                <col class="bh-w-refs" />
+                <col class="bh-w-ratio" />
+                <col class="bh-w-res" />
+                <col class="bh-w-count" />
+                <col class="bh-w-status" />
+                <col class="bh-w-actions" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th class="bh-th-check" scope="col">
+                    <input id="bh-check-all" class="bh-check" type="checkbox" aria-label="全选所有行" />
+                  </th>
+                  <th class="bh-th-index" scope="col">#</th>
+                  <th scope="col">模型</th>
+                  <th scope="col">模型版本</th>
+                  <th scope="col">提示词</th>
+                  <th scope="col">参考图</th>
+                  <th scope="col">比例</th>
+                  <th scope="col">分辨率</th>
+                  <th scope="col">次数</th>
+                  <th scope="col">状态</th>
+                  <th class="bh-th-actions" scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody id="bh-rows"></tbody>
+            </table>
+
+            <div class="bh-empty" id="bh-empty" hidden>
+              <span class="bh-empty-icon" aria-hidden="true"><i data-lucide="package-open"></i></span>
+              <p class="bh-empty-title">还没有待生成的行</p>
+              <p class="bh-empty-note">一行就是一次出图：选模型、写提示词、放参考图，然后一起提交。</p>
+              <button id="bh-empty-add" class="btn primary icon-btn" type="button">
+                <i data-lucide="plus"></i>
+                <span>新增 1 行</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="bh-footer">
+            <div class="bh-footer-info">
+              <p class="bh-hint">
+                <i data-lucide="mouse-pointer-click"></i>
+                <span>直接把图片拖进「参考图」格子，或在参考图 / 本行提示词框里按 Ctrl+V 粘贴截图</span>
+              </p>
+              <p class="bh-cost" id="bh-cost">
+                <i data-lucide="badge-check"></i>
+                <span id="bh-cost-text">本次预估：0 张</span>
+              </p>
+              <p class="bh-output">
+                <i data-lucide="folder-open"></i>
+                <span id="bh-output-path">输出至 --</span>
+                <button id="bh-open-settings" class="bh-link" type="button">修改</button>
+              </p>
+            </div>
+            <div class="bh-footer-action">
+              <p class="bh-warn">
+                注意：只提交「就绪」行；要重跑已成功的行，先点上方「清空成功」
+              </p>
+              <div class="bh-submit-row">
+                <button id="bh-cancel" class="btn ghost icon-btn bh-cancel" type="button" hidden>
+                  <i data-lucide="square"></i>
+                  <span>取消任务</span>
+                </button>
+                <button id="bh-submit" class="btn primary bh-submit" type="button">
+                  <i data-lucide="send"></i>
+                  <span id="bh-submit-label">开始提交（0 张）</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="bh-toast" id="bh-toast" role="status" aria-live="polite" hidden></div>
+          <p id="bh-live" class="sr-only" role="status" aria-live="polite"></p>
+        </section>
+      </main>
     </div>
+
+    <div id="bh-picker" class="modal hidden" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="bh-picker-title">
+      <div class="modal-card bh-picker-card">
+        <div class="section-head">
+          <div>
+            <h2 id="bh-picker-title">画廊选图</h2>
+            <p class="section-note" id="bh-picker-note">最近上传的参考图，点一下加入本行</p>
+          </div>
+          <button id="bh-picker-close" class="btn ghost icon-only" type="button" title="关闭" aria-label="关闭选图">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+        <div id="bh-picker-grid" class="bh-picker-grid"></div>
+        <div class="bh-picker-foot">
+          <span id="bh-picker-status" class="bh-picker-status"></span>
+          <button id="bh-picker-done" class="btn primary" type="button">完成</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="bh-results" class="modal hidden" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="bh-results-title">
+      <div class="modal-card bh-results-card">
+        <div class="section-head">
+          <div>
+            <h2 id="bh-results-title">生成结果</h2>
+            <p class="section-note" id="bh-results-note"></p>
+          </div>
+          <button id="bh-results-close" class="btn ghost icon-only" type="button" title="关闭" aria-label="关闭结果">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+        <div id="bh-results-grid" class="bh-results-grid"></div>
+      </div>
+    </div>
+
+    <input id="bh-file-input" type="file" accept="image/*" multiple hidden />
 
     <div id="settings-modal" class="modal hidden" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <form class="modal-card" id="settings-form" onsubmit="return false;">
@@ -381,11 +571,12 @@
       <button id="btn-close-lightbox" class="btn icon-only lightbox-close" type="button" title="关闭预览" aria-label="关闭预览">
         <i data-lucide="x"></i>
       </button>
-      <img id="lightbox-image" src="" alt="生成结果预览" />
+      <img id="lightbox-image" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" alt="生成结果预览" />
       <div id="lightbox-caption" class="lightbox-caption"></div>
     </div>
 
     <script src="/app.js?v=%%ASSET_VERSION%%"></script>
+    <script src="/baihuo.js?v=%%ASSET_VERSION%%"></script>
     <script>
       window.refreshIcons = function refreshIcons() {
         if (window.lucide && typeof window.lucide.createIcons === "function") {

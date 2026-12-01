@@ -9,7 +9,9 @@ block_cipher = None
 frontend_files = [
     ("frontend/index.html", "frontend"),
     ("frontend/app.js", "frontend"),
+    ("frontend/baihuo.js", "frontend"),
     ("frontend/styles.css", "frontend"),
+    ("frontend/baihuo.css", "frontend"),
     ("frontend/lucide.min.js", "frontend"),
     ("frontend/favicon.svg", "frontend"),
 ]

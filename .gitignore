@@ -19,6 +19,9 @@ build/
 dist/
 batch_image_dist/
 
+# Design / agent artifacts
+.impeccable/
+
 # OS / editor
 .DS_Store
 Thumbs.db

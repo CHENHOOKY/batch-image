@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import ipaddress
@@ -109,6 +109,50 @@ def _is_within(child: Path, parent: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+# --- 「百货」页面的参考图暂存目录 ----------------------------------------
+#
+# 浏览器拖拽/粘贴进来的图片先落在这里，再作为任务参考图上传统一处理：
+# 上传目录属于程序数据目录，assert_safe_directory 本身是拒绝它的，所以
+# 参考图校验必须单独放行这一处，且只允许图片文件。
+
+UPLOADS_DIR_NAME = "uploads"
+THUMBS_DIR_NAME = "thumbs"
+
+
+def uploads_dir() -> Path:
+    """本地暂存的上传参考图目录（随 DATA_DIR 一起迁移）。"""
+    path = Path(DATA_DIR) / UPLOADS_DIR_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def thumbs_dir() -> Path:
+    path = Path(DATA_DIR) / THUMBS_DIR_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def assert_row_reference(path: Path, *, field_name: str = "参考图") -> Path:
+    """校验「百货」行里的参考图路径。
+
+    与 assert_safe_file 的区别只有一处：本程序自己的上传暂存目录是可用的
+    （拖拽/粘贴进来的图片就存在那里），其余规则完全一致。
+    """
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{field_name}路径无效: {path}") from exc
+
+    if _is_within(resolved, uploads_dir().resolve()):
+        if not resolved.is_file():
+            raise ValueError(f"{field_name}不存在: {resolved.name}")
+        if resolved.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
+            raise ValueError(f"{field_name}必须是 jpg/jpeg/png/webp/bmp 图片")
+        return resolved
+
+    return assert_safe_file(resolved, field_name=field_name)
 
 # --- Model capability definitions ---
 

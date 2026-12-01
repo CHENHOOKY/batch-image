@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import hashlib
@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 
 from .api_client import NoovaApiError, NoovaClient
@@ -22,19 +23,29 @@ from .config import (
     validate_external_http_url,
 )
 from .job_manager import job_manager
-from .models import ApiResponse, BatchJobCreate, ScheduleCreate, SettingsUpdate
+from .models import (
+    ApiResponse,
+    BatchJobCreate,
+    RowJobCreate,
+    ScheduleCreate,
+    SettingsUpdate,
+    UploadImageRequest,
+)
 from .security import APP_TOKEN, HostGuardMiddleware, TokenAuthMiddleware
+from . import uploads as image_store
 
 ensure_dirs()
 
-app = FastAPI(title="批量出图", version="1.9.0")
+app = FastAPI(title="批量出图", version="1.10.0")
 frontend_dir = BASE_DIR / "frontend"
 
 # 静态资源只允许按白名单访问。资源 URL 会带上内容指纹，避免浏览器在新包首次
 # 启动时复用同一个 127.0.0.1 地址下旧版本的 JS/CSS 缓存。
 _STATIC_FILES: dict[str, str] = {
     "styles.css": "text/css; charset=utf-8",
+    "baihuo.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+    "baihuo.js": "application/javascript; charset=utf-8",
     "lucide.min.js": "application/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml",
 }
@@ -466,8 +477,66 @@ async def test_connection() -> ApiResponse:
 
 
 @app.get("/api/jobs")
-async def list_jobs() -> ApiResponse:
-    return ApiResponse(data=job_manager.list_jobs())
+async def list_jobs(kind: str = "") -> ApiResponse:
+    # kind=batch 让「批量出图」只看源文件夹任务，百货任务由百货页按 id 跟踪
+    return ApiResponse(data=job_manager.list_jobs(kind if kind in {"batch", "baihuo"} else ""))
+
+
+# ---- 「百货」页面：参考图暂存、缩略图、行式提交 ----------------------
+
+
+@app.post("/api/uploads")
+async def upload_reference(body: UploadImageRequest) -> ApiResponse:
+    """把浏览器拖拽 / 粘贴得到的图片暂存到本机，返回可再次引用的路径。"""
+    try:
+        data = await run_in_threadpool(image_store.save_data_url, body.name, body.data_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ApiResponse(message="已添加参考图", data=data)
+
+
+@app.get("/api/uploads/recent")
+async def recent_uploads(limit: int = 60) -> ApiResponse:
+    return ApiResponse(data=await run_in_threadpool(image_store.list_recent, limit))
+
+
+@app.get("/api/thumb")
+async def image_thumb(path: str, size: int = 96) -> FileResponse:
+    """参考图 / 结果图的缩略图。按源文件修改时间缓存，重复请求直接命中。"""
+    try:
+        target, media_type = await run_in_threadpool(image_store.thumbnail_for, path, size)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(
+        target,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/raw")
+async def image_raw(path: str) -> FileResponse:
+    try:
+        target, media_type = await run_in_threadpool(image_store.raw_image, path)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(
+        target,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/baihuo/submit")
+async def submit_rows(body: RowJobCreate) -> ApiResponse:
+    """按行提交「百货」任务：每行独立模型 / 比例 / 参考图 / 次数。"""
+    try:
+        job = await job_manager.create_rows_job(body.model_dump())
+        return ApiResponse(message="已开始生成", data=job.to_dict())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"提交失败: {exc}") from exc
 
 
 @app.get("/api/schedules")
