@@ -300,6 +300,10 @@
                 <i data-lucide="rows-3"></i>
                 <span>新增5行</span>
               </button>
+              <button id="bh-bulk-open" class="bh-tool" type="button">
+                <i data-lucide="sliders-horizontal"></i>
+                <span>统一设置</span>
+              </button>
             </div>
             <span class="bh-tool-divider" aria-hidden="true"></span>
             <div class="bh-toolbar-group">
@@ -322,9 +326,13 @@
                 <i data-lucide="circle-check"></i>
                 <span>清空成功 (<b id="bh-success-count">0</b>)</span>
               </button>
-              <button id="bh-clear-failed" class="bh-tool danger" type="button" disabled>
+              <button id="bh-clear-failed" class="bh-tool danger" type="button" title="把失败和已取消的行恢复为就绪" disabled>
                 <i data-lucide="circle-x"></i>
                 <span>清空失败 (<b id="bh-failed-count">0</b>)</span>
+              </button>
+              <button id="bh-retry-failed" class="bh-tool warn" type="button" title="只重新提交失败和已取消的行" disabled>
+                <i data-lucide="rotate-cw"></i>
+                <span>重试失败 (<b id="bh-retry-count">0</b>)</span>
               </button>
             </div>
             <p class="bh-summary" id="bh-summary">共 0 行 · 就绪 0 · 将生成 0 张</p>
@@ -380,7 +388,7 @@
             <div class="bh-footer-info">
               <p class="bh-hint">
                 <i data-lucide="mouse-pointer-click"></i>
-                <span>直接把图片拖进「参考图」格子，或在参考图 / 本行提示词框里按 Ctrl+V 粘贴截图</span>
+                <span>拖图到「参考图」或用 Ctrl+V 粘贴；Ctrl+Enter 提交，Alt+Enter 新增一行</span>
               </p>
               <p class="bh-cost" id="bh-cost">
                 <i data-lucide="badge-check"></i>
@@ -394,7 +402,7 @@
             </div>
             <div class="bh-footer-action">
               <p class="bh-warn">
-                注意：只提交「就绪」行；要重跑已成功的行，先点上方「清空成功」
+                注意：只提交「就绪」行；失败行可直接点「重试失败」，要重跑成功行先点「清空成功」
               </p>
               <div class="bh-submit-row">
                 <button id="bh-cancel" class="btn ghost icon-btn bh-cancel" type="button" hidden>
@@ -449,6 +457,55 @@
       </div>
     </div>
 
+    <div id="bh-bulk" class="modal hidden" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="bh-bulk-title">
+      <div class="modal-card bh-bulk-card">
+        <div class="section-head">
+          <div>
+            <h2 id="bh-bulk-title">统一设置</h2>
+            <p class="section-note" id="bh-bulk-scope">将应用到全部 0 行（提示词、参考图不变）</p>
+          </div>
+          <button id="bh-bulk-close" class="btn ghost icon-only" type="button" title="关闭" aria-label="关闭统一设置">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+
+        <div class="bh-bulk-grid">
+          <label class="field bh-bulk-wide">
+            <span>模型版本</span>
+            <select id="bh-bulk-model"></select>
+          </label>
+          <label class="field">
+            <span>比例</span>
+            <select id="bh-bulk-ratio"></select>
+          </label>
+          <label class="field">
+            <span>分辨率</span>
+            <select id="bh-bulk-size"></select>
+          </label>
+          <label class="field">
+            <span>次数</span>
+            <input id="bh-bulk-count" type="number" min="1" max="50" step="1" inputmode="numeric" />
+          </label>
+        </div>
+
+        <p class="bh-bulk-note">
+          只覆盖模型、比例、分辨率和次数；每行的提示词、参考图和当前生成状态都保持不变。
+          有勾选行时只应用给勾选的行。
+        </p>
+
+        <div class="action-bar modal-actions">
+          <span class="bh-bulk-hint" id="bh-bulk-hint">每行生成次数会被统一改写</span>
+          <div class="action-buttons">
+            <button id="bh-bulk-cancel" class="btn ghost" type="button">取消</button>
+            <button id="bh-bulk-apply" class="btn primary icon-btn" type="button">
+              <i data-lucide="check"></i>
+              <span>应用</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <input id="bh-file-input" type="file" accept="image/*" multiple hidden />
 
     <div id="settings-modal" class="modal hidden" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="settings-title">
@@ -469,6 +526,17 @@
             <input id="api-key" type="password" placeholder="已保存则留空不修改" autocomplete="off" />
             <span id="api-key-hint" class="field-hint"></span>
           </label>
+
+          <div class="field field-span-2">
+            <span>API Key 管理</span>
+            <div class="control-row">
+              <button id="btn-clear-api-key" class="btn ghost icon-btn" type="button" hidden>
+                <i data-lucide="key-round"></i>
+                <span>清除已保存的 API Key</span>
+              </button>
+              <span class="field-hint">清除后需要重新填写 Key 才能提交任务</span>
+            </div>
+          </div>
 
           <label class="field field-span-2">
             <span>API Base URL</span>

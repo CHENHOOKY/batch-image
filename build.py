@@ -34,9 +34,13 @@ def _run(cmd: list[str]) -> int:
 
 
 def _strip_config_dirs() -> list[str]:
-    """删除分发目录里混入的 data 目录，返回被删掉的相对路径。"""
+    """删除分发目录里混入的 data 目录，返回被删掉的相对路径。
+
+    只处理分发根目录和 _internal 下这两个明确位置，避免 rglob 误删第三方
+    包里本来就叫 ``data`` 的资源目录。
+    """
     removed: list[str] = []
-    for path in sorted(DIST_DIR.rglob("data")):
+    for path in (DIST_DIR / "data", DIST_DIR / "_internal" / "data"):
         if not path.is_dir():
             continue
         shutil.rmtree(path, ignore_errors=True)
@@ -46,7 +50,8 @@ def _strip_config_dirs() -> list[str]:
 
 def _make_zip() -> None:
     ZIP_PATH.unlink(missing_ok=True)
-    archive_root = DIST.parent
+    # 以 dist 为根，解压后直接就是 batch_image_dist 目录，而不是 dist/...
+    archive_root = DIST_DIR.parent
     with zipfile.ZipFile(ZIP_PATH, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(DIST_DIR.rglob("*")):
             if path.is_file():

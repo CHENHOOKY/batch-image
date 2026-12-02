@@ -1,9 +1,11 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import ipaddress
 import mimetypes
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -15,12 +17,21 @@ from .config import (
     get_model_info,
     model_supports_quality,
     validate_external_http_url,
+    validate_external_http_url_async,
 )
 
 MAX_IMAGE_DIM = 2048
+#: 读入内存前的源图硬上限。浏览器上传另有 25MB 限制，但路径/源文件夹引用
+#: 可以指向任意本机文件，必须在 read_bytes() 之前挡住超大文件。
+MAX_SOURCE_IMAGE_BYTES = 64 * 1024 * 1024
+#: 解码后的像素上限，避免超宽/超高图片把内存打满。
+MAX_SOURCE_IMAGE_PIXELS = 64_000_000
 MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 #: 写入任务记录 / 展示给用户的错误文本上限，避免把超长上游响应灌进 jobs.json
 MAX_ERROR_TEXT = 300
+#: Pillow 的 LOAD_TRUNCATED_IMAGES 是进程级全局开关，图片处理又放进了线程池，
+#: 必须串行化这段 decode/save，否则并发任务会互相把开关改回去。
+_PIL_LOCK = threading.Lock()
 
 
 def clip(text: Any, limit: int = MAX_ERROR_TEXT) -> str:
@@ -29,13 +40,23 @@ def clip(text: Any, limit: int = MAX_ERROR_TEXT) -> str:
     return value if len(value) <= limit else value[:limit] + "…"
 
 
-async def _validate_url_async(value: str, *, field_name: str) -> str:
+async def _validate_url_async(
+    value: str,
+    *,
+    field_name: str,
+    require_https: bool = False,
+) -> str:
     """在线程里做 URL 校验：内部的 DNS 解析是阻塞调用，不能占住事件循环。"""
-    import asyncio
-
-    return await asyncio.to_thread(
-        validate_external_http_url, value, field_name=field_name
+    return await validate_external_http_url_async(
+        value,
+        field_name=field_name,
+        require_https=require_https,
     )
+
+
+def assert_public_peer(response: "httpx.Response", field_name: str = "远端地址") -> None:
+    """核对这条连接实际连到的 IP 是否是公网地址（供其它直连 httpx 的接口复用）。"""
+    _assert_peer_public(response, field_name)
 
 
 def _assert_peer_public(response: "httpx.Response", field_name: str = "远端地址") -> None:
@@ -76,21 +97,41 @@ class NoovaClient:
         if not api_key or not api_key.strip():
             raise NoovaApiError("\u8bf7\u5148\u5728\u8bbe\u7f6e\u4e2d\u586b\u5199 API Key")
         self.api_key = api_key.strip()
-        try:
-            self.base_url = validate_external_http_url(base_url, field_name="API Base URL")
-        except ValueError as exc:
-            raise NoovaApiError(str(exc)) from exc
+        self.base_url = str(base_url or "").strip().rstrip("/")
         self.timeout = timeout
+        self.image_proxy_url = str(image_proxy_url or "").strip().rstrip("/")
+        # 只做不联网的格式校验；真正的 DNS/公网校验放到 __aenter__ 的线程里，
+        # 避免构造客户端时把异步调用方的事件循环卡住。
         try:
-            self.image_proxy_url = (
-                validate_external_http_url(image_proxy_url, field_name="图床 API URL")
-                if image_proxy_url else ""
+            validate_external_http_url(
+                self.base_url,
+                field_name="API Base URL",
+                resolve_host=False,
+                require_https=True,
             )
+            if self.image_proxy_url:
+                validate_external_http_url(
+                    self.image_proxy_url,
+                    field_name="图床 API URL",
+                    resolve_host=False,
+                    require_https=True,
+                )
         except ValueError as exc:
             raise NoovaApiError(str(exc)) from exc
         self._client: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> "NoovaClient":
+        self.base_url = await _validate_url_async(
+            self.base_url,
+            field_name="API Base URL",
+            require_https=True,
+        )
+        if self.image_proxy_url:
+            self.image_proxy_url = await _validate_url_async(
+                self.image_proxy_url,
+                field_name="图床 API URL",
+                require_https=True,
+            )
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=60.0, read=self.timeout, write=self.timeout, pool=60.0),
             follow_redirects=False,
@@ -123,7 +164,7 @@ class NoovaClient:
         content: bytes | None = None,
     ) -> Any:
         # 每次出站前重新校验一次：设置可能是很久以前保存的，域名解析结果可能已变化
-        base = await _validate_url_async(self.base_url, field_name="API Base URL")
+        base = await _validate_url_async(self.base_url, field_name="API Base URL", require_https=True)
         url = f"{base}{path}"
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(
@@ -190,6 +231,14 @@ class NoovaClient:
         """
         if not file_path.exists() or not file_path.is_file():
             raise NoovaApiError(f"\u6587\u4ef6\u4e0d\u5b58\u5728: {file_path}")
+        try:
+            file_size = file_path.stat().st_size
+        except OSError as exc:
+            raise NoovaApiError(f"\u8bfb\u53d6\u56fe\u7247\u4fe1\u606f\u5931\u8d25: {file_path}") from exc
+        if file_size > MAX_SOURCE_IMAGE_BYTES:
+            raise NoovaApiError(
+                f"图片超过 {MAX_SOURCE_IMAGE_BYTES // (1024 * 1024)}MB 上限: {file_path.name}"
+            )
 
         try:
             raw_bytes = file_path.read_bytes()
@@ -204,30 +253,36 @@ class NoovaClient:
         except ImportError:
             return raw_bytes, raw_content_type
 
-        previous_truncated_setting = ImageFile.LOAD_TRUNCATED_IMAGES
-        ImageFile.LOAD_TRUNCATED_IMAGES = True
-        try:
-            with Image.open(file_path) as source:
-                source.load()
-                img = source
-                if img.mode not in ("RGB", "RGBA"):
-                    img = img.convert("RGB")
-                w, h = img.size
-                if max(w, h) > MAX_IMAGE_DIM:
-                    ratio = MAX_IMAGE_DIM / max(w, h)
-                    img = img.resize((int(w * ratio), int(h * ratio)), Image.LANCZOS)
-                # JPEG has no alpha: flatten RGBA -> RGB to avoid save errors
-                if img.mode == "RGBA":
-                    img = img.convert("RGB")
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=85)
-                return buf.getvalue(), "image/jpeg"
-        except (OSError, ValueError):
-            # Some camera/export tools leave a recoverable trailing stream or
-            # metadata block.  Preserve the original bytes for the proxy/API.
-            return raw_bytes, raw_content_type
-        finally:
-            ImageFile.LOAD_TRUNCATED_IMAGES = previous_truncated_setting
+        with _PIL_LOCK:
+            previous_truncated_setting = ImageFile.LOAD_TRUNCATED_IMAGES
+            ImageFile.LOAD_TRUNCATED_IMAGES = True
+            try:
+                with Image.open(file_path) as source:
+                    width, height = source.size
+                    if width * height > MAX_SOURCE_IMAGE_PIXELS:
+                        raise NoovaApiError(
+                            f"图片像素过大（{width}×{height}），请先压缩后再上传"
+                        )
+                    source.load()
+                    img = source
+                    if img.mode not in ("RGB", "RGBA"):
+                        img = img.convert("RGB")
+                    w, h = img.size
+                    if max(w, h) > MAX_IMAGE_DIM:
+                        ratio = MAX_IMAGE_DIM / max(w, h)
+                        img = img.resize((int(w * ratio), int(h * ratio)), Image.LANCZOS)
+                    # JPEG has no alpha: flatten RGBA -> RGB to avoid save errors
+                    if img.mode == "RGBA":
+                        img = img.convert("RGB")
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=85)
+                    return buf.getvalue(), "image/jpeg"
+            except (OSError, ValueError):
+                # Some camera/export tools leave a recoverable trailing stream or
+                # metadata block.  Preserve the original bytes for the proxy/API.
+                return raw_bytes, raw_content_type
+            finally:
+                ImageFile.LOAD_TRUNCATED_IMAGES = previous_truncated_setting
 
     def encode_image_base64(self, file_path: Path) -> str:
         """Fallback: encode image as a complete data URL."""
@@ -244,10 +299,11 @@ class NoovaClient:
 
         Falls back to a data: URL when no image_proxy_url is configured.
         """
+        # PIL 解码/缩放是同步 CPU 工作，必须放线程里，不能阻塞事件循环。
+        data, content_type = await asyncio.to_thread(self._prepare_image_bytes, file_path)
         if not self.image_proxy_url:
-            return self.encode_image_base64(file_path)
+            return f"data:{content_type};base64," + base64.b64encode(data).decode("utf-8")
 
-        data, content_type = self._prepare_image_bytes(file_path)
         extension = mimetypes.guess_extension(content_type) or ".bin"
         ext = extension.lstrip(".")
         filename = f"{file_path.stem or 'image'}_{uuid.uuid4().hex[:8]}.{ext}"
@@ -259,7 +315,11 @@ class NoovaClient:
             trust_env=False,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
         )
-        proxy_url = await _validate_url_async(self.image_proxy_url, field_name="图床 API URL")
+        proxy_url = await _validate_url_async(
+            self.image_proxy_url,
+            field_name="图床 API URL",
+            require_https=True,
+        )
         try:
             response = await client.post(
                 proxy_url,

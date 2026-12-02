@@ -26,6 +26,11 @@ from .config import assert_row_reference, thumbs_dir, uploads_dir
 #: 单张参考图上限（解码后）。商品实拍图通常 2–8MB，25MB 足够且能挡住误传。
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
 
+#: 缩略图源文件上限。本地路径引用不受浏览器 25MB 上传限制约束，
+#: 这里防止一张超大图在缩略图生成时把内存打满。
+MAX_THUMB_SOURCE_BYTES = 128 * 1024 * 1024
+MAX_THUMB_SOURCE_PIXELS = 80_000_000
+
 #: 单张缩略图上限（像素边长）。
 MAX_THUMB_SIZE = 1024
 
@@ -86,11 +91,17 @@ def save_data_url(name: str, data_url: str) -> dict[str, Any]:
         clean_name = f"{clean_name}{suffix}"
     digest = hashlib.sha1(data).hexdigest()[:16]
     target = uploads_dir() / f"{digest}__{clean_name}"
-    if not target.exists():
-        target.write_bytes(data)
-    width, height = _image_size(target)
-    if not width or not height:
-        raise ValueError("无法读取这张图片，请换一张")
+    # 先写临时文件并验证，确认是能解码的图片后再原子替换，
+    # 避免损坏图片在 uploads 目录里留下无法打开的孤儿文件。
+    tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_bytes(data)
+        width, height = _image_size(tmp)
+        if not width or not height:
+            raise ValueError("无法读取这张图片，请换一张")
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
     return {
         "path": str(target.resolve()),
         "name": clean_name,
@@ -152,6 +163,10 @@ def thumbnail_for(path: str, size: int = 96) -> tuple[Path, str]:
         stat = source.stat()
     except OSError as exc:
         raise ValueError("图片不存在") from exc
+    if stat.st_size > MAX_THUMB_SOURCE_BYTES:
+        raise ValueError(
+            f"图片超过 {MAX_THUMB_SOURCE_BYTES // (1024 * 1024)}MB，无法生成缩略图"
+        )
 
     key = hashlib.sha1(
         f"{source}|{stat.st_mtime_ns}|{stat.st_size}|{size}".encode("utf-8")
@@ -162,6 +177,10 @@ def thumbnail_for(path: str, size: int = 96) -> tuple[Path, str]:
 
     try:
         with Image.open(source) as image:
+            if image.width * image.height > MAX_THUMB_SOURCE_PIXELS:
+                raise ValueError(
+                    f"图片像素过大（{image.width}×{image.height}），无法生成缩略图"
+                )
             image = ImageOps.exif_transpose(image)
             image.thumbnail((size, size), Image.Resampling.LANCZOS)
             if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):
@@ -173,7 +192,9 @@ def thumbnail_for(path: str, size: int = 96) -> tuple[Path, str]:
                 image = image.convert("RGB")
             buffer = io.BytesIO()
             image.save(buffer, format="JPEG", quality=84, optimize=True)
-    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+    except ValueError as exc:
+        raise ValueError(str(exc) or "无法生成缩略图，这张图片可能已损坏") from exc
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise ValueError("无法生成缩略图，这张图片可能已损坏") from exc
 
     # 同一张图可能被并行请求两次，临时文件名不能共用，否则会写坏 JPEG

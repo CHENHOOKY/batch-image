@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .config import ALL_ASPECT_RATIOS, get_model_info, validate_external_http_url
 
 
 class SettingsUpdate(BaseModel):
     api_key: str | None = None
+    clear_api_key: bool = False
     base_url: str | None = None
     model: str | None = None
     aspect_ratio: str | None = None
@@ -28,7 +29,14 @@ class SettingsUpdate(BaseModel):
     def validate_http_url(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return value
-        return validate_external_http_url(value, field_name="URL")
+        # 这里只做格式/协议检查，不做 DNS 解析：真正的公网校验在 async 路由里跑，
+        # 避免设置保存请求把事件循环卡在 getaddrinfo 上。
+        return validate_external_http_url(
+            value,
+            field_name="URL",
+            resolve_host=False,
+            require_https=True,
+        )
 
     @field_validator("model")
     @classmethod
@@ -192,7 +200,7 @@ class RowCreate(BaseModel):
     key: str = Field(default="", max_length=64)
     index: int = Field(default=0, ge=0, le=999)
     model: str
-    prompt: str = Field(..., min_length=1, max_length=8000)
+    prompt: str = Field(..., min_length=1)
     aspect_ratio: str = "9:16"
     image_size: str = ""
     quality: str = ""
@@ -238,6 +246,21 @@ class RowCreate(BaseModel):
         if cleaned and cleaned not in {"auto", "low", "medium", "high"}:
             raise ValueError("不支持的质量选项")
         return cleaned
+
+    @model_validator(mode="after")
+    def validate_model_capabilities(self) -> "RowCreate":
+        """比例要按模型校验：GPT 系列支持的 3:1 对 nano 系列并不存在。
+
+        接口层先挡住，避免整批提交到一半才因为某一行比例不支持而失败。
+        """
+        info = get_model_info(self.model)
+        ratios = info.get("aspect_ratios") or []
+        if ratios and self.aspect_ratio not in ratios:
+            raise ValueError(f"{self.model} 不支持比例 {self.aspect_ratio}")
+        sizes = info.get("image_sizes") or []
+        if self.image_size and self.image_size not in sizes:
+            raise ValueError(f"{self.model} 不支持分辨率 {self.image_size}")
+        return self
 
 
 class RowJobCreate(BaseModel):

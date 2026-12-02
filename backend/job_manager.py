@@ -62,6 +62,15 @@ def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def display_image_name(path: Path) -> str:
+    """上传暂存文件名形如 ``<sha1>__原名.png``，展示 / 命名时要还原成原名。"""
+    name = Path(path).name
+    prefix, separator, rest = name.partition("__")
+    if separator and len(prefix) == 16 and all(ch in "0123456789abcdef" for ch in prefix):
+        return rest or name
+    return name
+
+
 def unique_output_path(directory: Path, stem: str, suffix: str) -> Path:
     candidate = directory / f"{stem}{suffix}"
     if not candidate.exists():
@@ -672,12 +681,21 @@ class JobManager:
             raise ValueError(f"已有任务正在运行：{active.id}，请等待完成或先取消")
 
         settings = load_settings()
+        if not str(settings.get("api_key") or "").strip():
+            raise ValueError("请先在设置中填写 API Key")
         global_source = str(payload.get("source_dir") or settings.get("source_dir") or "").strip()
         global_output = str(payload.get("output_dir") or settings.get("output_dir") or "").strip()
         model = payload.get("model") or settings.get("model") or DEFAULT_MODEL_ID
         aspect_ratio = payload.get("aspect_ratio") or settings.get("aspect_ratio") or "1:1"
         quality = payload.get("quality") or settings.get("quality") or "auto"
         image_size = payload.get("image_size") or settings.get("image_size") or ""
+        model_info = get_model_info(str(model))
+        allowed_ratios = set(model_info.get("aspect_ratios") or [])
+        if allowed_ratios and str(aspect_ratio) not in allowed_ratios:
+            raise ValueError(f"{model} 不支持比例 {aspect_ratio}")
+        allowed_sizes = set(model_info.get("image_sizes") or [])
+        if image_size and str(image_size) not in allowed_sizes:
+            raise ValueError(f"{model} 不支持分辨率 {image_size}")
         concurrency = int(payload.get("concurrency") or settings.get("concurrency") or 2)
         concurrency = max(1, min(concurrency, 10))
         poll_interval_sec = float(
@@ -824,6 +842,10 @@ class JobManager:
             raise ValueError(f"已有任务正在运行：{active.id}，请等待完成或先取消")
 
         settings = load_settings()
+        # 先把「能不能跑」检查完再建任务：缺 API Key 时直接拦在这里，
+        # 比先建一个必然失败的 job、再让整张表变成「失败」清楚得多。
+        if not str(settings.get("api_key") or "").strip():
+            raise ValueError("请先在设置中填写 API Key")
         output_raw = str(payload.get("output_dir") or settings.get("output_dir") or "").strip()
         if not output_raw:
             raise ValueError("请先在设置中配置输出文件夹")
@@ -848,6 +870,13 @@ class JobManager:
             raise ValueError("至少填写 1 行有效的提示词")
         if len(rows) > 50:
             raise ValueError("一次最多提交 50 行")
+
+        try:
+            declared_total = sum(int(row.get("count") or 1) for row in rows)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("次数必须是 1–50 的整数") from exc
+        if declared_total > 200:
+            raise ValueError(f"本次将生成 {declared_total} 张，超过单次 200 张的上限")
 
         total_images = 0
         job_tasks: list[JobTask] = []
@@ -875,8 +904,8 @@ class JobManager:
             image_size = str(row.get("image_size") or "").strip()
             if image_size and image_size not in {"1K", "2K", "4K"}:
                 raise ValueError(f"第 {index + 1} 行：不支持的图像尺寸 {image_size}")
-            if image_size and not (model_info.get("image_sizes") or []):
-                image_size = ""
+            if image_size and image_size not in (model_info.get("image_sizes") or []):
+                raise ValueError(f"第 {index + 1} 行：{model} 不支持分辨率 {image_size}")
 
             count = int(row.get("count") or 1)
             if count < 1 or count > 50:
@@ -884,18 +913,26 @@ class JobManager:
             total_images += count
 
             ref_paths: list[Path] = []
+            seen_refs: set[str] = set()
             for ref in row.get("refs") or []:
                 raw_path = str((ref or {}).get("path") if isinstance(ref, dict) else ref or "").strip()
                 if not raw_path:
                     continue
-                ref_paths.append(
-                    assert_row_reference(Path(raw_path), field_name=f"第 {index + 1} 行参考图")
-                )
+                resolved_ref = assert_row_reference(Path(raw_path), field_name=f"第 {index + 1} 行参考图")
+                # 同一张图重复出现会让「第一张是源图」的语义变模糊，
+                # 也会让同一张图被重复上传，这里直接按路径去重。
+                ref_key = str(resolved_ref)
+                if ref_key in seen_refs:
+                    continue
+                seen_refs.add(ref_key)
+                ref_paths.append(resolved_ref)
             if len(ref_paths) > 3:
                 ref_paths = ref_paths[:3]
 
-            source_path = ref_paths[-1] if ref_paths else None
-            extra_paths = ref_paths[:-1] if ref_paths else []
+            # 第一张是源图（商品主图），其余作为固定参考图；提交时源图放在最后，
+            # 和上游 referenceImages 里「参考图 + 主图」的顺序保持一致。
+            source_path = ref_paths[0] if ref_paths else None
+            extra_paths = ref_paths[1:] if ref_paths else []
 
             prompt_name = folder_name_from_prompt(prompt, 32)
             row_dir = output_base / f"行{index + 1}-{prompt_name}"
@@ -906,8 +943,8 @@ class JobManager:
                 row_key = f"{row_key}-{uuid.uuid4().hex[:4]}"
             used_row_keys.add(row_key)
 
-            source_stem = source_path.stem if source_path else f"行{index + 1}"
-            source_name = source_path.name if source_path else f"{source_stem}.png"
+            source_name = display_image_name(source_path) if source_path else f"行{index + 1}.png"
+            source_stem = Path(source_name).stem or f"行{index + 1}"
 
             for copy_index in range(count):
                 output_name = (
@@ -1210,7 +1247,7 @@ class JobManager:
                 if raw_path and raw_path not in fixed_url_lookup:
                     try:
                         task.status = "uploading"
-                        task.message = "正在上传固定参考图：" + Path(raw_path).name
+                        task.message = "正在上传固定参考图：" + display_image_name(Path(raw_path))
                         url = await client.upload_image_direct(Path(raw_path))
                         fixed_url_lookup[raw_path] = url
                         task.status = "pending"

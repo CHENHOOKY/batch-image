@@ -83,6 +83,7 @@ const el = {
   settingsModal: document.getElementById("settings-modal"),
   apiKey: document.getElementById("api-key"),
   apiKeyHint: document.getElementById("api-key-hint"),
+  clearApiKey: document.getElementById("btn-clear-api-key"),
   baseUrl: document.getElementById("base-url"),
   imageProxyUrl: document.getElementById("image-proxy-url"),
   settingsModel: document.getElementById("settings-model"),
@@ -177,14 +178,28 @@ function ensureDefaultScheduleTime() {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      "X-Auth-Token": window.__APP_TOKEN__ || "",
-      ...(options.headers || {}),
-    },
-  });
+  const { timeoutMs = 60000, ...rest } = options;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let response;
+  try {
+    response = await fetch(path, {
+      ...rest,
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Auth-Token": window.__APP_TOKEN__ || "",
+        ...(rest.headers || {}),
+      },
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("请求超时，请检查本机服务或上游网络");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 
   let payload = null;
   try {
@@ -944,6 +959,7 @@ async function loadSettings() {
       ? `已保存：${s.api_key_masked || "****"}（留空不修改）`
       : "尚未配置 API Key";
   }
+  if (el.clearApiKey) el.clearApiKey.hidden = !s.api_key_set;
   el.baseUrl.value = s.base_url || DEFAULT_BASE_URL;
   if (el.imageProxyUrl) el.imageProxyUrl.value = s.image_proxy_url || DEFAULT_IMAGE_PROXY_URL;
   applyModelValue(el.settingsModel, el.settingsModelCustom, s.model || DEFAULT_MODEL);
@@ -1009,6 +1025,25 @@ async function saveSettings() {
 
   setSettingsMessage(res.message || "设置已保存");
   await loadSettings();
+  // 「百货」页面的输出目录、价格和余额都依赖设置，保存后通知它同步一次，
+  // 否则要刷新页面才能看到新的输出目录。
+  window.dispatchEvent(new CustomEvent("batch-image:settings-saved"));
+}
+
+async function clearApiKey() {
+  if (!state.apiKeySet) return;
+  if (!window.confirm("确定清除已保存的 API Key 吗？清除后需要重新填写才能提交任务。")) return;
+  try {
+    const res = await api("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ clear_api_key: true }),
+    });
+    setSettingsMessage(res.message || "API Key 已清除");
+    await loadSettings();
+    window.dispatchEvent(new CustomEvent("batch-image:settings-saved"));
+  } catch (err) {
+    setSettingsMessage(err.message || String(err), true);
+  }
 }
 
 async function testConnection() {
@@ -1361,6 +1396,7 @@ async function refreshJob() {
       if (!jobs.length) return;
       state.currentJobId = jobs[0].id;
     }
+    const requestedJobId = state.currentJobId;
 
     let res;
     try {
@@ -1369,6 +1405,8 @@ async function refreshJob() {
       const sig = encodeURIComponent(state.lastJobSig || "");
       res = await api(`/api/jobs/${state.currentJobId}?sig=${sig}`);
     } catch (err) {
+      // 如果请求期间已经切换/清理了任务，这个旧错误不应影响新任务
+      if (state.currentJobId !== requestedJobId) return;
       // 历史记录有条数上限，旧任务可能已被清理
       if (String(err.message || "").includes("任务不存在")) {
         state.currentJobId = null;
@@ -1379,6 +1417,8 @@ async function refreshJob() {
       }
       throw err;
     }
+    // 请求发出后如果已经切到新任务/被清理，旧响应不能覆盖当前界面
+    if (state.currentJobId !== requestedJobId) return;
     if (res.data && res.data.unchanged) {
       // 状态未变化，无需重绘；注意必须在这里返回，
       // 否则下面会拿 undefined 的 status 去判断按钮可用性
@@ -1480,6 +1520,8 @@ function bindEvents() {
   if (el.btnTheme) el.btnTheme.addEventListener("click", toggleTheme);
   document.getElementById("btn-open-settings").addEventListener("click", openSettings);
   document.getElementById("btn-close-settings").addEventListener("click", closeSettings);
+  const clearKeyButton = document.getElementById("btn-clear-api-key");
+  if (clearKeyButton) clearKeyButton.addEventListener("click", clearApiKey);
   document.getElementById("btn-save-settings").addEventListener("click", async () => {
     try {
       await saveSettings();

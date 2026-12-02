@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import ipaddress
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -307,11 +309,24 @@ def normalize_model_id(model_id: Any) -> str:
     return cleaned if cleaned in _MODELS_BY_ID else DEFAULT_MODEL_ID
 
 
-def validate_external_http_url(value: str, *, field_name: str = "URL", resolve_host: bool = True) -> str:
-    """Return a normalized public http(s) URL, rejecting local/private targets."""
+def validate_external_http_url(
+    value: str,
+    *,
+    field_name: str = "URL",
+    resolve_host: bool = True,
+    require_https: bool = False,
+) -> str:
+    """Return a normalized public http(s) URL, rejecting local/private targets.
+
+    ``require_https`` is used for endpoints that receive the API Key: over plain
+    HTTP the key would travel in clear text even after DNS validation.
+    """
     cleaned = str(value or "").strip().rstrip("/")
     parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+    allowed_schemes = {"https"} if require_https else {"http", "https"}
+    if parsed.scheme not in allowed_schemes or not parsed.netloc or not parsed.hostname:
+        if require_https:
+            raise ValueError(f"{field_name} 必须使用 https 地址")
         raise ValueError(f"{field_name} 必须是 http/https 地址")
     if parsed.username or parsed.password:
         raise ValueError(f"{field_name} 不能包含用户名或密码")
@@ -339,6 +354,21 @@ def validate_external_http_url(value: str, *, field_name: str = "URL", resolve_h
             reject_non_public(info[4][0])
 
     return cleaned
+
+
+async def validate_external_http_url_async(
+    value: str,
+    *,
+    field_name: str = "URL",
+    require_https: bool = False,
+) -> str:
+    """异步版本的 URL 校验：DNS 解析是阻塞调用，不能占住事件循环。"""
+    return await asyncio.to_thread(
+        validate_external_http_url,
+        value,
+        field_name=field_name,
+        require_https=require_https,
+    )
 
 
 def get_model_info(model_id: str) -> dict[str, Any]:
@@ -388,8 +418,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 
 def ensure_dirs() -> None:
+    # 只保证程序数据目录存在。输出目录由用户配置（打包版在用户目录），
+    # 不能在只读的 _MEIPASS / Program Files 下强行创建。
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    (BASE_DIR / "outputs").mkdir(parents=True, exist_ok=True)
 
 
 def load_settings() -> dict[str, Any]:
@@ -401,7 +432,14 @@ def load_settings() -> dict[str, Any]:
     try:
         with CONFIG_PATH.open("r", encoding="utf-8") as f:
             data = json.load(f)
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        # 损坏的配置先留档再回退默认值，避免用户的 Key 被静默抹掉后无法找回
+        backup = CONFIG_PATH.with_name(f"settings.corrupt-{int(time.time())}.json")
+        try:
+            CONFIG_PATH.replace(backup)
+            print(f"[批量出图] 设置文件损坏，已备份到 {backup.name}: {exc}")
+        except OSError:
+            print(f"[批量出图] 设置文件损坏且无法备份: {exc}")
         data = {}
 
     merged = dict(DEFAULT_SETTINGS)
@@ -447,8 +485,13 @@ def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
         merged["max_retry_count"] = max(0, min(int(merged.get("max_retry_count") or 0), 10))
     except (TypeError, ValueError):
         merged["max_retry_count"] = 0
-    with CONFIG_PATH.open("w", encoding="utf-8") as f:
-        json.dump(merged, f, ensure_ascii=False, indent=2)
+    text = json.dumps(merged, ensure_ascii=False, indent=2)
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(CONFIG_PATH)
+    finally:
+        tmp.unlink(missing_ok=True)
     return merged
 
 

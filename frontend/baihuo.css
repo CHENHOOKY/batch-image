@@ -125,6 +125,15 @@ html[data-theme="dark"] {
   border-color: var(--ok-line);
 }
 
+.bh-tool.warn {
+  color: var(--warn);
+}
+
+.bh-tool.warn:hover:not(:disabled) {
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+}
+
 .bh-tool.is-arming {
   color: var(--danger);
   background: var(--danger-soft);
@@ -176,11 +185,17 @@ html[data-theme="dark"] {
 
 .bh-table {
   width: 100%;
-  min-width: 1240px;
+  min-width: 1256px;
   table-layout: fixed;
   border-collapse: separate;
   border-spacing: 0;
   font-size: 12px;
+}
+
+/* responsive 卡片布局给 .bh-table 设了 display:block，会盖掉 [hidden]，
+   空表时把「还没有待生成的行」和表尾新增行同时露出来 */
+.bh-table[hidden] {
+  display: none !important;
 }
 
 /* 现有结果表在 styles.css 里按 5 列写死了百分比列宽；这里重置掉，
@@ -227,7 +242,7 @@ html[data-theme="dark"] {
 }
 
 .bh-w-actions {
-  width: 96px;
+  width: 112px;
 }
 
 .bh-table thead th {
@@ -567,6 +582,46 @@ html[data-theme="dark"] {
   white-space: nowrap;
 }
 
+.bh-ref-role {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.bh-ref.is-source .bh-ref-role {
+  padding: 1px 4px;
+  color: var(--primary);
+  font-size: 9.5px;
+  font-weight: 700;
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-line);
+  border-radius: 4px;
+}
+
+.bh-ref-promote {
+  flex: 0 0 auto;
+  padding: 0 2px;
+  color: var(--primary);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  background: transparent;
+  border: 0;
+  border-radius: 3px;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+
+.bh-ref-promote:hover {
+  background: var(--primary-soft);
+  opacity: 1;
+}
+
 .bh-ref-name.is-missing {
   color: var(--danger);
 }
@@ -894,6 +949,10 @@ html[data-theme="dark"] {
   font-weight: 600;
 }
 
+.bh-cost.is-over-limit {
+  color: var(--danger);
+}
+
 .bh-output span {
   max-width: 520px;
   overflow: hidden;
@@ -956,18 +1015,43 @@ html[data-theme="dark"] {
   bottom: 92px;
   left: 50%;
   z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 10px;
   max-width: min(560px, calc(100% - 32px));
   padding: 9px 14px;
   color: var(--panel);
   font-size: 12px;
   font-weight: 600;
   line-height: 1.4;
-  text-align: center;
+  text-align: left;
   background: var(--ink);
   border-radius: 9px;
   box-shadow: var(--shadow-lift);
   transform: translateX(-50%);
   animation: bh-toast-in 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.bh-toast[hidden] {
+  display: none !important;
+}
+
+.bh-toast-action {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 750;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 5px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.bh-toast-action:hover {
+  background: rgba(255, 255, 255, 0.26);
 }
 
 .bh-toast.is-error {
@@ -978,6 +1062,34 @@ html[data-theme="dark"] {
 .bh-toast.is-success {
   color: #fff;
   background: var(--ok);
+}
+
+/* ---------- 统一设置弹窗 ---------- */
+
+.bh-bulk-card {
+  width: min(560px, 100%);
+}
+
+.bh-bulk-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.bh-bulk-wide {
+  grid-column: 1 / -1;
+}
+
+.bh-bulk-note {
+  margin: 14px 0 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.bh-bulk-hint {
+  color: var(--muted);
+  font-size: 11.5px;
 }
 
 /* ---------- 选图 / 结果弹窗 ---------- */
@@ -1177,7 +1289,9 @@ html[data-theme="dark"] {
 .bh-step:focus-visible,
 .bh-icon-btn:focus-visible,
 .bh-ref-action:focus-visible,
+.bh-ref-promote:focus-visible,
 .bh-ref-remove:focus-visible,
+.bh-toast-action:focus-visible,
 .bh-check:focus-visible,
 .bh-picker-item:focus-visible,
 .bh-result-thumb:focus-visible,
@@ -1226,7 +1340,7 @@ html[data-theme="dark"] {
 
 @media (max-width: 1180px) {
   .bh-table {
-    min-width: 1160px;
+    min-width: 1176px;
   }
 
   .bh-w-refs {
@@ -1436,9 +1550,44 @@ html[data-theme="dark"] {
   }
 }
 
+/* 全局样式在窄屏把 .section-head 改成了竖排，统一设置的关闭按钮会被挤到
+   标题下面；这里保持「标题 + 右上角关闭」的弹窗形态 */
+@media (max-width: 760px) {
+  .bh-bulk-card .section-head {
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .bh-bulk-card .section-head > div {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .bh-bulk-card .section-head .btn {
+    flex: 0 0 auto;
+  }
+}
+
 @media (max-width: 600px) {
   .bh-row {
     grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .bh-bulk-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .bh-bulk-wide {
+    grid-column: 1 / -1;
+  }
+
+  .bh-bulk-card .modal-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .bh-bulk-card .action-buttons {
+    justify-content: flex-end;
   }
 
   .bh-cell-model {

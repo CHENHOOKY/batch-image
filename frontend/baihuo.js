@@ -11,6 +11,8 @@
   const MAX_ROWS = 50;
   const MAX_REFS = 3;
   const MAX_COUNT = 50;
+  //: 后端单次任务最多 200 张，前端提前拦住，避免提交后才报错
+  const MAX_TOTAL_IMAGES = 200;
   const MAX_FILE_BYTES = 25 * 1024 * 1024;
   //: 缩略图加载前的透明占位，避免出现浏览器默认的破图图标
   const BLANK_IMG = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
@@ -42,6 +44,7 @@
     jobCounts: { success: 0, failed: 0, total: 0 },
     pollTimer: null,
     pollInFlight: false,
+    pollFailures: 0,
     lastSig: "",
     lastFocused: null,
     initialized: false,
@@ -61,6 +64,11 @@
     newRowIds: new Set(),
     focusRowId: "",
     listenersBound: false,
+    bulk: { model: "", ratio: "", size: "", count: 1 },
+    lastDeleted: null,
+    saveWarned: false,
+    saveTimer: null,
+    savePending: false,
   };
 
   /* ---------- 小工具 ---------- */
@@ -147,17 +155,33 @@
     }
   }
 
-  function toast(message, kind = "") {
+  function toast(message, kind = "", action = null, duration = 0) {
     const node = $("bh-toast");
     if (!node) return;
-    node.textContent = message;
+    node.replaceChildren();
+    const text = document.createElement("span");
+    text.className = "bh-toast-text";
+    text.textContent = message;
+    node.appendChild(text);
+    if (action && typeof action.onClick === "function") {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "bh-toast-action";
+      button.textContent = action.label || "撤销";
+      button.addEventListener("click", () => {
+        node.hidden = true;
+        action.onClick();
+      });
+      node.appendChild(button);
+    }
     node.classList.toggle("is-error", kind === "error");
     node.classList.toggle("is-success", kind === "success");
     node.hidden = false;
     clearTimeout(state.toastTimer);
+    const ttl = duration || (kind === "error" ? 5200 : action ? 6000 : 3200);
     state.toastTimer = setTimeout(() => {
       node.hidden = true;
-    }, kind === "error" ? 5200 : 3200);
+    }, ttl);
   }
 
   function refreshIcons() {
@@ -229,6 +253,12 @@
             .filter((item) => item && item.path)
             .map((item) => ({ path: String(item.path), name: String(item.name || basename(item.path)), url: String(item.url || "") }))
         : [],
+      // 重试失败行时暂时保留旧结果，等新任务结束后与新增结果合并
+      retainedOutputs: Array.isArray(seed.retainedOutputs)
+        ? seed.retainedOutputs
+            .filter((item) => item && item.path)
+            .map((item) => ({ path: String(item.path), name: String(item.name || basename(item.path)), url: String(item.url || "") }))
+        : [],
     };
   }
 
@@ -249,11 +279,11 @@
     }
     if (Array.isArray(parsed)) {
       // 早期结构：直接存了数组
-      return { rows: parsed.map((item) => makeRow(item)), jobId: null };
+      return { rows: parsed.slice(0, MAX_ROWS).map((item) => makeRow(item)), jobId: null };
     }
     if (parsed && Array.isArray(parsed.rows)) {
       return {
-        rows: parsed.rows.map((item) => makeRow(item)),
+        rows: parsed.rows.slice(0, MAX_ROWS).map((item) => makeRow(item)),
         jobId: parsed.jobId ? String(parsed.jobId) : null,
       };
     }
@@ -277,13 +307,34 @@
             message: row.message,
             jobId: row.jobId,
             outputs: row.outputs,
+            retainedOutputs: row.retainedOutputs,
           })),
           jobId: state.jobId,
           savedAt: Date.now(),
         })
       );
     } catch (_) {
-      // localStorage 满了也不该打断出图
+      // localStorage 满了不打断出图，但必须让用户知道刷新会丢内容
+      if (!state.saveWarned) {
+        state.saveWarned = true;
+        toast("浏览器本地存储写入失败，刷新后表格可能丢失，请先提交或减少行数", "error", null, 7000);
+      }
+    }
+  }
+
+  function scheduleSaveRows() {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(() => {
+      state.saveTimer = null;
+      saveRows();
+    }, 250);
+  }
+
+  function flushRows() {
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+      saveRows();
     }
   }
 
@@ -327,6 +378,9 @@
     clearLabel: $("bh-clear-label"),
     clearSuccess: $("bh-clear-success"),
     clearFailed: $("bh-clear-failed"),
+    retryFailed: $("bh-retry-failed"),
+    retryCount: $("bh-retry-count"),
+    bulk: $("bh-bulk-open"),
     add1: $("bh-add-1"),
     add5: $("bh-add-5"),
     submit: $("bh-submit"),
@@ -364,19 +418,29 @@
 
   function refsHtml(row) {
     const list = row.refs
-      .map(
-        (ref, index) => `
-        <li class="bh-ref">
+      .map((ref, index) => {
+        const isSource = index === 0;
+        const label = ref.name || basename(ref.path);
+        return `
+        <li class="bh-ref${isSource ? " is-source" : ""}">
           <img class="bh-ref-thumb" src="${BLANK_IMG}" data-thumb="${escapeHtml(ref.path)}" alt="" loading="lazy" />
-          <span class="bh-ref-name" title="${escapeHtml(ref.path)}">${escapeHtml(ref.name || basename(ref.path))}</span>
-          <button class="bh-ref-remove" type="button" data-act="remove-ref" data-ref-index="${index}" title="移除这张参考图" aria-label="移除 ${escapeHtml(ref.name || basename(ref.path))}">
+          <span class="bh-ref-role">${isSource ? "源图" : `图${index + 1}`}</span>
+          <span class="bh-ref-name" title="${escapeHtml(ref.path)}">${escapeHtml(label)}</span>
+          ${
+            isSource
+              ? ""
+              : `<button class="bh-ref-promote" type="button" data-act="make-source" data-ref-index="${index}" title="把这张移到第一位，作为源图和结果命名依据" aria-label="把 ${escapeHtml(label)} 设为源图">设为源图</button>`
+          }
+          <button class="bh-ref-remove" type="button" data-act="remove-ref" data-ref-index="${index}" title="移除这张参考图" aria-label="移除 ${escapeHtml(label)}">
             <i data-lucide="x"></i>
           </button>
-        </li>`
-      )
+        </li>`;
+      })
       .join("");
 
-    const empty = row.refs.length ? "" : `<div class="bh-ref-empty">拖入 / 粘贴图片，最多 3 张</div>`;
+    const empty = row.refs.length
+      ? ""
+      : `<div class="bh-ref-empty" title="最多 3 张；第一张作为源图，用于结果命名">拖入 / 粘贴图片，最多 3 张；第一张为源图</div>`;
     const busy = state.refBusyRowId === row.id ? " is-busy" : "";
     const pathOpen = state.pathRowId === row.id;
     const pathForm = pathOpen
@@ -467,15 +531,20 @@
   function actionsHtml(row) {
     const hasOutputs = row.outputs.length > 0;
     const locked = rowIsActive(row);
+    const canRerun = !!String(row.prompt || "").trim() && !locked && !isJobRunning();
+    const blocked = isJobRunning() && locked;
     return `
       <div class="bh-row-actions">
         <button class="bh-icon-btn${hasOutputs ? " is-active" : ""}" type="button" data-act="results" title="${hasOutputs ? "查看生成结果" : "暂无生成结果"}" aria-label="查看生成结果"${hasOutputs ? "" : " disabled"}>
           <i data-lucide="images"></i>
         </button>
-        <button class="bh-icon-btn" type="button" data-act="duplicate" title="复制这一行" aria-label="复制这一行"${isJobRunning() && locked ? " disabled" : ""}>
+        <button class="bh-icon-btn" type="button" data-act="rerun" title="重跑这一行（会消耗积分）" aria-label="重跑这一行"${canRerun ? "" : " disabled"}>
+          <i data-lucide="rotate-cw"></i>
+        </button>
+        <button class="bh-icon-btn" type="button" data-act="duplicate" title="复制这一行" aria-label="复制这一行"${blocked ? " disabled" : ""}>
           <i data-lucide="copy"></i>
         </button>
-        <button class="bh-icon-btn danger" type="button" data-act="delete" title="删除这一行" aria-label="删除这一行"${isJobRunning() && locked ? " disabled" : ""}>
+        <button class="bh-icon-btn danger" type="button" data-act="delete" title="删除这一行" aria-label="删除这一行"${blocked ? " disabled" : ""}>
           <i data-lucide="trash-2"></i>
         </button>
       </div>`;
@@ -490,7 +559,7 @@
         <td class="bh-cell-check">
           <input class="bh-check" type="checkbox" data-role="select" aria-label="选择第 ${index + 1} 行"${isSelected ? " checked" : ""} />
         </td>
-        <td class="bh-cell-index">${index + 1}</td>
+        <td class="bh-cell-index" title="Alt+↑ / Alt+↓ 调整行顺序">${index + 1}</td>
         <td class="bh-cell-model" data-label="模型">
           <div class="bh-model-pick" data-provider="${providerOf(row.model)}">
             <span class="bh-provider-dot" aria-hidden="true"></span>
@@ -505,7 +574,7 @@
           </select>
         </td>
         <td class="bh-cell-prompt">
-          <textarea class="bh-prompt" data-role="prompt" spellcheck="false" placeholder="描述这张商品图：主体、场景、光线、构图…">${escapeHtml(row.prompt)}</textarea>
+          <textarea class="bh-prompt" data-role="prompt" spellcheck="false" title="Ctrl+Enter 提交 · Alt+Enter 在下方新增一行" placeholder="描述这张商品图：主体、场景、光线、构图…">${escapeHtml(row.prompt)}</textarea>
         </td>
         <td class="bh-cell-refs">${refsHtml(row)}</td>
         <td class="bh-cell-ratio" data-label="比例">
@@ -545,9 +614,46 @@
     </tr>`;
   }
 
+  function focusSnapshot() {
+    const active = document.activeElement;
+    if (!active || !el.rows || !el.rows.contains(active)) return null;
+    const tr = active.closest("tr[data-row-id]");
+    const role = active.getAttribute("data-role");
+    if (!tr || !role) return null;
+    const snapshot = { rowId: tr.getAttribute("data-row-id"), role };
+    if (active.tagName === "TEXTAREA") {
+      snapshot.start = active.selectionStart;
+      snapshot.end = active.selectionEnd;
+    }
+    return snapshot;
+  }
+
+  function restoreFocus(snapshot) {
+    if (!snapshot) return false;
+    const node = el.rows.querySelector(
+      `tr[data-row-id="${CSS.escape(snapshot.rowId)}"] [data-role="${snapshot.role}"]`
+    );
+    if (!node) return false;
+    node.focus({ preventScroll: true });
+    if (typeof snapshot.start === "number" && typeof node.setSelectionRange === "function") {
+      try {
+        node.setSelectionRange(snapshot.start, snapshot.end);
+      } catch (_) {
+        // number 输入框不支持选区，忽略即可
+      }
+    }
+    return true;
+  }
+
   function render() {
     if (!el.rows) return;
+    // 改模型、加参考图都会整表重绘；记住焦点，避免键盘操作被打断
+    const snapshot = focusSnapshot();
     el.rows.innerHTML = state.rows.map((row, index) => rowHtml(row, index)).join("") + addRowHtml();
+    state.rows.forEach((row) => {
+      const tr = el.rows.querySelector(`tr[data-row-id="${CSS.escape(row.id)}"]`);
+      if (tr) tr.dataset.actionState = rowActionState(row);
+    });
     const isEmpty = state.rows.length === 0;
     if (el.table) el.table.hidden = isEmpty;
     if (el.empty) el.empty.hidden = !isEmpty;
@@ -562,8 +668,19 @@
       );
       state.focusRowId = "";
       if (target) target.focus();
+    } else {
+      restoreFocus(snapshot);
     }
     refreshIcons();
+  }
+
+  function rowActionState(row) {
+    return [
+      row.status,
+      String(Boolean(String(row.prompt || "").trim())),
+      row.outputs.length,
+      isJobRunning() ? "1" : "0",
+    ].join("|");
   }
 
   function renderRowStatus(row) {
@@ -573,7 +690,13 @@
     const statusCell = tr.querySelector(".bh-cell-status");
     if (statusCell) statusCell.innerHTML = statusHtml(row);
     const actionsCell = tr.querySelector(".bh-cell-actions");
-    if (actionsCell) actionsCell.innerHTML = actionsHtml(row);
+    const actionState = rowActionState(row);
+    // 轮询期间状态没变就不要重建整组操作按钮，否则正在用键盘/鼠标操作
+    // 的用户会丢失焦点。
+    if (actionsCell && tr.dataset.actionState !== actionState) {
+      actionsCell.innerHTML = actionsHtml(row);
+      tr.dataset.actionState = actionState;
+    }
     const providerWrap = tr.querySelector(".bh-model-pick");
     if (providerWrap) providerWrap.setAttribute("data-provider", providerOf(row.model));
   }
@@ -583,7 +706,7 @@
     const ready = readyRows().length;
     const will = willGenerate();
     const success = state.rows.filter((row) => row.status === "success").length;
-    const failed = state.rows.filter((row) => row.status === "failed").length;
+    const failed = state.rows.filter((row) => row.status === "failed" || row.status === "cancelled").length;
     const selected = state.selected.size;
 
     if (el.summary) {
@@ -593,10 +716,13 @@
     if (el.deleteCount) el.deleteCount.textContent = String(selected);
     if (el.successCount) el.successCount.textContent = String(success);
     if (el.failedCount) el.failedCount.textContent = String(failed);
+    if (el.retryCount) el.retryCount.textContent = String(failed);
     if (el.duplicate) el.duplicate.disabled = selected === 0;
     if (el.deleteSelected) el.deleteSelected.disabled = selected === 0;
     if (el.clearSuccess) el.clearSuccess.disabled = success === 0;
     if (el.clearFailed) el.clearFailed.disabled = failed === 0;
+    if (el.retryFailed) el.retryFailed.disabled = failed === 0 || isJobRunning();
+    if (el.bulk) el.bulk.disabled = total === 0;
     if (el.clear) el.clear.disabled = total === 0 || isJobRunning();
     if (el.checkAll) {
       const allSelected = total > 0 && selected === total;
@@ -609,14 +735,17 @@
     const will = willGenerate();
     const ready = readyRows();
     const running = isJobRunning();
+    const overLimit = will > MAX_TOTAL_IMAGES;
 
     if (el.submit) {
-      el.submit.disabled = will === 0 || state.submitting || running;
+      el.submit.disabled = will === 0 || state.submitting || running || overLimit;
     }
     if (el.submitLabel) {
       el.submitLabel.textContent = state.submitting
         ? "正在提交…"
-        : `开始提交（${will} 张）`;
+        : overLimit
+          ? `超出上限（${will}/${MAX_TOTAL_IMAGES} 张）`
+          : `开始提交（${will} 张）`;
     }
     if (el.cancel) el.cancel.hidden = !running;
 
@@ -636,8 +765,10 @@
       });
       const balance = formatBalance(state.credit);
       const credits = pricedCount > 0 ? ` · 约 ${formatInt(priced)} 积分` : "";
-      const unknownText = unknown && pricedCount > 0 ? " · 部分模型价格未知" : "";
+      const unknownText = unknown ? (pricedCount > 0 ? " · 部分模型价格未知" : " · 价格待获取") : "";
       el.cost.textContent = `本次预估：${will} 张${credits}${unknownText} / 当前余额：${balance}`;
+      const costLine = el.cost.closest(".bh-cost");
+      if (costLine) costLine.classList.toggle("is-over-limit", overLimit);
     }
 
     if (el.outputPath) {
@@ -656,8 +787,26 @@
 
   /* ---------- 缩略图 ---------- */
 
-  function cachedImage(cache, url, key) {
-    if (cache.has(key)) return cache.get(key);
+  function evictCache(cache, maxEntries) {
+    while (cache.size > maxEntries) {
+      const oldestKey = cache.keys().next().value;
+      const promise = cache.get(oldestKey);
+      cache.delete(oldestKey);
+      // 被淘汰的 blob URL 必须回收，否则预览过的原图会一直占着内存
+      Promise.resolve(promise)
+        .then((url) => URL.revokeObjectURL(url))
+        .catch(() => {});
+    }
+  }
+
+  function cachedImage(cache, url, key, maxEntries = 0) {
+    const existing = cache.get(key);
+    if (existing) {
+      // 命中后移到队尾，实现简单的 LRU
+      cache.delete(key);
+      cache.set(key, existing);
+      return existing;
+    }
     const promise = (async () => {
       const response = await fetch(url, { headers: { "X-Auth-Token": token() } });
       if (!response.ok) throw new Error("图片加载失败");
@@ -665,7 +814,10 @@
       return URL.createObjectURL(blob);
     })();
     cache.set(key, promise);
-    promise.catch(() => cache.delete(key));
+    promise.catch(() => {
+      if (cache.get(key) === promise) cache.delete(key);
+    });
+    if (maxEntries > 0) evictCache(cache, maxEntries);
     return promise;
   }
 
@@ -673,7 +825,8 @@
     return cachedImage(
       state.thumbCache,
       `/api/thumb?size=${encodeURIComponent(size)}&path=${encodeURIComponent(path)}`,
-      `t${size}:${path}`
+      `t${size}:${path}`,
+      600
     );
   }
 
@@ -681,7 +834,8 @@
     return cachedImage(
       state.rawCache,
       `/api/raw?path=${encodeURIComponent(path)}`,
-      `r:${path}`
+      `r:${path}`,
+      8
     );
   }
 
@@ -762,17 +916,45 @@
       toast("正在生成的行不能删除", "error");
       return;
     }
+    // 记下每行原来的位置，删除后可以用「撤销」原位放回去
+    const entries = removable.map((row) => ({ row, index: state.rows.indexOf(row) }));
     const ids = new Set(removable.map((row) => row.id));
     state.rows = state.rows.filter((row) => !ids.has(row.id));
     ids.forEach((id) => state.selected.delete(id));
+    state.lastDeleted = { entries };
     saveRows();
     render();
-    if (blocked.length) toast(`已删除 ${removable.length} 行，${blocked.length} 行正在生成未删除`, "error");
-    else toast(`已删除 ${removable.length} 行`);
+    if (blocked.length) {
+      toast(`已删除 ${removable.length} 行，${blocked.length} 行正在生成未删除`, "error");
+    } else {
+      toast(`已删除 ${removable.length} 行`, "", { label: "撤销", onClick: undoDelete });
+    }
+  }
+
+  function undoDelete() {
+    const pending = state.lastDeleted;
+    if (!pending || !pending.entries.length) return;
+    if (state.rows.length + pending.entries.length > MAX_ROWS) {
+      toast(`最多 ${MAX_ROWS} 行，无法恢复这次删除`, "error");
+      return;
+    }
+    state.lastDeleted = null;
+    // 按原下标从小到大插回，位置和删除前一致
+    const entries = pending.entries.slice().sort((a, b) => a.index - b.index);
+    entries.forEach((entry) => {
+      const at = Math.max(0, Math.min(entry.index, state.rows.length));
+      state.rows.splice(at, 0, entry.row);
+    });
+    state.focusRowId = entries[0] ? entries[0].row.id : "";
+    saveRows();
+    render();
+    toast(`已恢复 ${entries.length} 行`, "success");
   }
 
   function clearByStatus(status) {
-    const target = state.rows.filter((row) => row.status === status);
+    // 「清空失败」也覆盖已取消的行：取消后同样需要一个回到就绪的入口
+    const wanted = status === "failed" ? ["failed", "cancelled"] : [status];
+    const target = state.rows.filter((row) => wanted.includes(row.status));
     if (!target.length) return;
     if (isJobRunning()) {
       toast("任务运行中，完成后再清空状态", "error");
@@ -782,14 +964,17 @@
       row.status = "ready";
       row.message = "";
       row.jobId = "";
-      row.outputs = [];
+      row.retainedOutputs = [];
+      // 失败行可能已经产出了部分成功的结果，清状态时保留，
+      // 否则文件还在磁盘上、界面上却找不到了。
+      if (status === "success") row.outputs = [];
     });
     saveRows();
     render();
     toast(
       status === "success"
         ? `已清空 ${target.length} 行成功状态，可重新提交`
-        : `已清空 ${target.length} 行失败状态，可重新提交`
+        : `已清空 ${target.length} 行失败/取消状态，可重新提交`
     );
   }
 
@@ -818,16 +1003,237 @@
     state.selected.clear();
     state.jobId = null;
     state.jobStatus = "";
+    state.lastDeleted = null;
     stopPolling();
     saveRows();
     render();
     toast("已清空所有行");
   }
 
+  function moveRow(row, delta) {
+    const index = state.rows.indexOf(row);
+    const next = index + delta;
+    if (index < 0 || next < 0 || next >= state.rows.length) return;
+    state.rows.splice(index, 1);
+    state.rows.splice(next, 0, row);
+    state.focusRowId = row.id;
+    saveRows();
+    render();
+  }
+
+  function addRowAfter(row) {
+    if (state.rows.length >= MAX_ROWS) {
+      toast(`最多 ${MAX_ROWS} 行`, "error");
+      return;
+    }
+    const created = makeRow({
+      model: row.model,
+      ratio: row.ratio,
+      size: row.size,
+      count: row.count,
+    });
+    const index = state.rows.indexOf(row);
+    state.rows.splice(index + 1, 0, created);
+    state.newRowIds.add(created.id);
+    state.focusRowId = created.id;
+    state.activeRowId = created.id;
+    saveRows();
+    render();
+  }
+
+  /* ---------- 状态恢复 / 重试 ---------- */
+
+  function recoverActiveRows(message = "") {
+    const active = state.rows.filter(rowIsActive);
+    if (!active.length) return 0;
+    active.forEach((row) => {
+      row.status = "ready";
+      row.message = message;
+      row.jobId = "";
+      row.retainedOutputs = [];
+    });
+    saveRows();
+    render();
+    return active.length;
+  }
+
+  function retryFailedRows() {
+    const failed = state.rows.filter(
+      (row) => (row.status === "failed" || row.status === "cancelled") && String(row.prompt || "").trim()
+    );
+    if (!failed.length) return;
+    if (isJobRunning()) {
+      toast("已有任务正在运行，请等待完成或取消", "error");
+      return;
+    }
+    // 只补没成功的份数；已经成功的结果先挂到 retainedOutputs，
+    // 等新任务结束后再和新结果合并，避免重复生成、也避免旧结果消失。
+    const countOverrides = new Map();
+    failed.forEach((row) => {
+      const missing = Math.max(1, Math.min(MAX_COUNT, row.count - row.outputs.length));
+      countOverrides.set(row.id, missing);
+      if (row.outputs.length) row.retainedOutputs = row.outputs.slice();
+      row.status = "ready";
+      row.message = "";
+    });
+    saveRows();
+    render();
+    submitRows(failed, countOverrides);
+  }
+
+  function rerunRow(row) {
+    if (!String(row.prompt || "").trim()) {
+      toast("先填写提示词再重跑", "error");
+      return;
+    }
+    if (rowIsActive(row) || isJobRunning()) {
+      toast("这一行正在生成，等当前任务结束再重跑", "error");
+      return;
+    }
+    row.status = "ready";
+    row.message = "";
+    saveRows();
+    render();
+    submitRows([row]);
+  }
+
+  /* ---------- 统一设置 ---------- */
+
+  function bulkTargets() {
+    return state.selected.size ? selectedRows() : state.rows.slice();
+  }
+
+  function bulkModelOptionsHtml(selected) {
+    return PROVIDERS.map((provider) => {
+      const items = modelsOf(provider.id);
+      if (!items.length) return "";
+      return `<optgroup label="${escapeHtml(provider.label)}">${items
+        .map(
+          (item) =>
+            `<option value="${escapeHtml(item.id)}"${item.id === selected ? " selected" : ""}>${escapeHtml(item.id)}</option>`
+        )
+        .join("")}</optgroup>`;
+    }).join("");
+  }
+
+  function renderBulkModel() {
+    const select = $("bh-bulk-model");
+    if (select) select.innerHTML = bulkModelOptionsHtml(state.bulk.model);
+  }
+
+  function renderBulkDependent() {
+    const ratioSelect = $("bh-bulk-ratio");
+    const sizeSelect = $("bh-bulk-size");
+    const countInput = $("bh-bulk-count");
+    const scope = $("bh-bulk-scope");
+    if (ratioSelect) {
+      ratioSelect.innerHTML = ratiosOf(state.bulk.model)
+        .map(
+          (value) =>
+            `<option value="${escapeHtml(value)}"${value === state.bulk.ratio ? " selected" : ""}>${escapeHtml(value)}</option>`
+        )
+        .join("");
+    }
+    if (sizeSelect) {
+      const sizes = sizesOf(state.bulk.model);
+      sizeSelect.innerHTML = sizes.length
+        ? sizes
+            .map(
+              (value) =>
+                `<option value="${escapeHtml(value)}"${value === state.bulk.size ? " selected" : ""}>${escapeHtml(value)}</option>`
+            )
+            .join("")
+        : `<option value="">—</option>`;
+      sizeSelect.disabled = sizes.length === 0;
+    }
+    if (countInput) countInput.value = String(state.bulk.count);
+    if (scope) {
+      scope.textContent = state.selected.size
+        ? `将应用到选中的 ${bulkTargets().length} 行（提示词、参考图不变）`
+        : `将应用到全部 ${bulkTargets().length} 行（提示词、参考图不变）`;
+    }
+  }
+
+  function openBulk() {
+    if (!state.rows.length) {
+      toast("先新增 1 行，再统一设置", "error");
+      return;
+    }
+    const seed = state.rows.find((row) => row.id === state.activeRowId) || state.rows[0];
+    state.bulk = { model: seed.model, ratio: seed.ratio, size: seed.size, count: seed.count };
+    renderBulkModel();
+    renderBulkDependent();
+    openModal($("bh-bulk"), $("bh-bulk-close"));
+    refreshIcons();
+  }
+
+  function closeBulk() {
+    closeModal($("bh-bulk"));
+  }
+
+  function onBulkModelChange() {
+    const select = $("bh-bulk-model");
+    if (!select) return;
+    const model = select.value;
+    if (!state.models.some((item) => item.id === model)) return;
+    state.bulk.model = model;
+    const ratios = ratiosOf(model);
+    if (!ratios.includes(state.bulk.ratio)) {
+      state.bulk.ratio = ratios.includes("9:16") ? "9:16" : ratios[0];
+    }
+    const sizes = sizesOf(model);
+    state.bulk.size = sizes.length ? (sizes.includes(state.bulk.size) ? state.bulk.size : sizes[0]) : "";
+    renderBulkDependent();
+  }
+
+  function applyBulk() {
+    const targets = bulkTargets();
+    if (!targets.length) {
+      toast("先新增行，再统一设置", "error");
+      return;
+    }
+    // 直接读弹窗里的值：模型切换会重建比例 / 分辨率下拉，
+    // 只靠 state 缓存容易和应用时看到的值不一致。
+    const modelSelect = $("bh-bulk-model");
+    const ratioSelect = $("bh-bulk-ratio");
+    const sizeSelect = $("bh-bulk-size");
+    const countInput = $("bh-bulk-count");
+    const model = modelSelect ? modelSelect.value : state.bulk.model;
+    if (!state.models.some((item) => item.id === model)) {
+      toast("请选择可用的模型版本", "error");
+      return;
+    }
+    const ratios = ratiosOf(model);
+    const ratio = ratioSelect && ratios.includes(ratioSelect.value) ? ratioSelect.value : ratios[0];
+    const sizes = sizesOf(model);
+    const size = sizes.length && sizeSelect && sizes.includes(sizeSelect.value) ? sizeSelect.value : sizes[0] || "";
+    const count = clampCount(countInput ? countInput.value : state.bulk.count);
+    state.bulk = { model, ratio, size, count };
+    targets.forEach((row) => {
+      row.model = model;
+      row.ratio = ratio;
+      row.size = size;
+      row.count = count;
+    });
+    saveRows();
+    closeBulk();
+    render();
+    toast(`已把设置应用到 ${targets.length} 行`);
+  }
+
   function removeRef(row, index) {
     row.refs.splice(index, 1);
     saveRows();
     render();
+  }
+
+  function makeSourceRef(row, index) {
+    if (index <= 0 || index >= row.refs.length) return;
+    const [ref] = row.refs.splice(index, 1);
+    row.refs.unshift(ref);
+    saveRows();
+    render();
+    toast("已设为源图（第一张提交，并作为结果命名依据）");
   }
 
   function clearRefs(row) {
@@ -947,6 +1353,8 @@
 
   function handlePaste(event) {
     if (currentView() !== "baihuo") return;
+    // 设置 / 选图 / 统一设置弹窗开着时，粘贴图片不应落到背后的行里
+    if (document.querySelector(".modal:not(.hidden)")) return;
     const files = Array.from((event.clipboardData && event.clipboardData.files) || []).filter((file) =>
       String(file.type || "").startsWith("image/")
     );
@@ -1186,15 +1594,29 @@
 
   /* ---------- 提交 / 轮询 ---------- */
 
-  async function submitRows() {
+  async function submitRows(explicit, countOverrides = null) {
     if (state.submitting) return;
     if (isJobRunning()) {
       toast("已有任务正在运行，请等待完成或先取消", "error");
       return;
     }
-    const target = readyRows();
+    // explicit 用于「重试失败」「重跑这一行」：只提交指定行，
+    // 不把表格里其它就绪的草稿一起带出去。
+    const pool = Array.isArray(explicit)
+      ? explicit.filter((row) => !rowIsActive(row) && String(row.prompt || "").trim())
+      : readyRows();
+    const target = pool.slice();
     if (!target.length) {
-      toast("没有可提交的行：请先填写提示词", "error");
+      toast(Array.isArray(explicit) ? "选中的行没有可提交的提示词" : "没有可提交的行：请先填写提示词", "error");
+      return;
+    }
+    const countOf = (row) =>
+      countOverrides instanceof Map && countOverrides.has(row.id)
+        ? clampCount(countOverrides.get(row.id))
+        : row.count;
+    const total = target.reduce((sum, row) => sum + countOf(row), 0);
+    if (total > MAX_TOTAL_IMAGES) {
+      toast(`一次最多生成 ${MAX_TOTAL_IMAGES} 张，当前 ${total} 张，请减少行数或次数`, "error");
       return;
     }
 
@@ -1211,7 +1633,7 @@
         prompt: row.prompt.trim(),
         aspect_ratio: row.ratio,
         image_size: row.size || "",
-        count: row.count,
+        count: countOf(row),
         refs: row.refs.map((ref) => ({ path: ref.path })),
       })),
     };
@@ -1226,18 +1648,22 @@
       state.jobId = job.id;
       state.jobStatus = job.status || "queued";
       state.lastSig = job.sig || "";
-      target.forEach((row) => {
-        row.status = "submitting";
-        row.message = "已提交，等待生成";
-        row.jobId = job.id;
-        row.outputs = [];
-      });
-      saveRows();
-      render();
-      const submitted = job.total || willGenerate();
-      toast(`已提交 ${submitted} 张，开始生成`, "success");
-      announce(`已提交 ${submitted} 张，正在生成`);
-      startPolling();
+      state.pollFailures = 0;
+    target.forEach((row) => {
+      if (!(countOverrides instanceof Map && countOverrides.has(row.id))) {
+        // 普通提交是重新开始，不需要再合并上一轮的结果
+        row.retainedOutputs = [];
+      }
+      row.status = "submitting";
+      row.message = "已提交，等待生成";
+      row.jobId = job.id;
+    });
+    saveRows();
+    render();
+    const submitted = job.total || total;
+    toast(`已提交 ${submitted} 张，开始生成`, "success");
+    announce(`已提交 ${submitted} 张，正在生成`);
+    startPolling();
     } catch (err) {
       toast(err.message || String(err), "error");
     } finally {
@@ -1248,6 +1674,11 @@
 
   function applyJob(job) {
     if (!job || !job.id) return;
+    const terminalStates = ["completed", "failed", "cancelled"];
+    // 取消之后才返回的旧轮询响应不能把已结束的任务改回生成中；
+    // 换了新任务后，旧任务的迟到响应也不该覆盖当前表格。
+    if (terminalStates.includes(state.jobStatus) && !terminalStates.includes(job.status)) return;
+    if (state.jobId && job.id !== state.jobId) return;
     state.jobId = job.id;
     state.jobStatus = job.status || state.jobStatus;
     if (job.sig) state.lastSig = job.sig;
@@ -1275,13 +1706,20 @@
       const failed = tasks.filter((item) => item.status === "failed").length;
       const cancelled = tasks.filter((item) => item.status === "cancelled").length;
       const active = total - success - failed - cancelled;
-      const outputs = tasks
+      let outputs = tasks
         .filter((item) => item.status === "success" && item.output_path)
         .map((item) => ({
           path: item.output_path,
           name: basename(item.output_path),
           url: item.result_url || "",
         }));
+      if (row.retainedOutputs && row.retainedOutputs.length) {
+        const seen = new Set(outputs.map((item) => item.path));
+        outputs = [
+          ...row.retainedOutputs.filter((item) => !seen.has(item.path)),
+          ...outputs,
+        ];
+      }
 
       let status = row.status;
       let message = "";
@@ -1306,6 +1744,7 @@
       row.status = status;
       row.message = message;
       row.outputs = outputs;
+      if (active === 0) row.retainedOutputs = [];
       row.jobId = job.id;
     });
 
@@ -1320,6 +1759,9 @@
 
     if (["completed", "failed", "cancelled"].includes(state.jobStatus)) {
       stopPolling();
+      // 任务结束后行操作（重跑 / 复制 / 删除）的可用状态要整体刷新一次
+      state.rows.forEach((row) => renderRowStatus(row));
+      refreshIcons();
       const counts = state.jobCounts;
       if (state.jobStatus === "cancelled") {
         toast("任务已取消");
@@ -1355,11 +1797,15 @@
     if (!state.jobId || state.pollInFlight) return;
     if (currentView() !== "baihuo") return;
     state.pollInFlight = true;
+    const requestedId = state.jobId;
     try {
       const sig = encodeURIComponent(state.lastSig || "");
       const response = await bhApi(`/api/jobs/${state.jobId}?sig=${sig}`);
       const data = response && response.data;
       if (!data) return;
+      // 请求发出后如果已经取消 / 换了任务，旧响应直接丢弃
+      if (state.jobId !== requestedId) return;
+      state.pollFailures = 0;
       if (data.unchanged) {
         state.lastSig = data.sig || state.lastSig;
         return;
@@ -1369,7 +1815,19 @@
       if (String(err.message || "").includes("任务不存在")) {
         stopPolling();
         state.jobId = null;
-        toast("任务记录已被清理", "error");
+        state.jobStatus = "";
+        const recovered = recoverActiveRows();
+        toast(
+          recovered
+            ? `任务记录已被清理，${recovered} 行已恢复为就绪，可重新提交`
+            : "任务记录已被清理",
+          "error"
+        );
+      } else {
+        state.pollFailures += 1;
+        if (state.pollFailures === 3) {
+          toast("与后台连接中断，正在继续重试；任务不会丢失", "error", null, 6000);
+        }
       }
     } finally {
       state.pollInFlight = false;
@@ -1385,7 +1843,14 @@
     } catch (err) {
       if (String(err.message || "").includes("任务不存在")) {
         state.jobId = null;
+        state.jobStatus = "";
         saveRows();
+        const recovered = recoverActiveRows();
+        if (recovered) {
+          toast(`上次任务已结束，${recovered} 行已恢复为就绪`, "error");
+        }
+      } else {
+        toast(`恢复任务状态失败：${err.message || err}`, "error", null, 6000);
       }
     }
   }
@@ -1394,8 +1859,10 @@
     if (!state.jobId) return;
     try {
       const response = await bhApi(`/api/jobs/${state.jobId}/cancel`, { method: "POST" });
-      applyJob(response.data);
-      toast("已发送取消请求");
+      const job = response && response.data;
+      applyJob(job);
+      // 已经取消完成时 applyJob 会给出「任务已取消」，别再被这句盖掉
+      if (job && job.status !== "cancelled") toast("已发送取消请求");
     } catch (err) {
       toast(err.message || String(err), "error");
     }
@@ -1460,6 +1927,8 @@
     if (emptyAdd) emptyAdd.addEventListener("click", () => addRows(1));
     if (el.duplicate) el.duplicate.addEventListener("click", () => duplicateRows(selectedRows()));
     if (el.deleteSelected) el.deleteSelected.addEventListener("click", () => deleteRows(selectedRows()));
+    if (el.bulk) el.bulk.addEventListener("click", openBulk);
+    if (el.retryFailed) el.retryFailed.addEventListener("click", retryFailedRows);
     if (el.clear) el.clear.addEventListener("click", clearAll);
     if (el.clearSuccess) el.clearSuccess.addEventListener("click", () => clearByStatus("success"));
     if (el.clearFailed) el.clearFailed.addEventListener("click", () => clearByStatus("failed"));
@@ -1509,6 +1978,21 @@
     }
 
     document.addEventListener("paste", handlePaste);
+
+    window.addEventListener("batch-image:settings-saved", () => {
+      loadSettings().then(() => {
+        updateFooter();
+        if (!state.settings || state.settings.api_key_set !== false) {
+          loadPrices();
+          fetchCredit();
+        } else {
+          // Key 被清除后，旧的余额/价格不能再显示成仍然有效
+          state.prices = {};
+          state.credit = null;
+          updateFooter();
+        }
+      });
+    });
 
     // 拖到行内任意位置都算这一行的参考图；拖到面板空白处给明确提示，
     // 免得浏览器直接把图片当页面打开、把当前表格冲掉
@@ -1565,20 +2049,49 @@
       if (close) close.addEventListener("click", closeResults);
     }
 
+    const bulkModal = $("bh-bulk");
+    if (bulkModal) {
+      bulkModal.addEventListener("click", (event) => {
+        if (event.target === bulkModal) closeBulk();
+      });
+      const close = $("bh-bulk-close");
+      if (close) close.addEventListener("click", closeBulk);
+      const cancel = $("bh-bulk-cancel");
+      if (cancel) cancel.addEventListener("click", closeBulk);
+      const apply = $("bh-bulk-apply");
+      if (apply) apply.addEventListener("click", applyBulk);
+      const model = $("bh-bulk-model");
+      if (model) model.addEventListener("change", onBulkModelChange);
+    }
+
     document.addEventListener("keydown", (event) => {
       if (currentView() !== "baihuo") return;
       const picker = $("bh-picker");
       const results = $("bh-results");
+      const bulk = $("bh-bulk");
       const openModalNode = picker && !picker.classList.contains("hidden")
         ? picker
-        : (results && !results.classList.contains("hidden") ? results : null);
+        : results && !results.classList.contains("hidden")
+          ? results
+          : bulk && !bulk.classList.contains("hidden")
+            ? bulk
+            : null;
 
       if (event.key === "Escape") {
+        // 灯箱盖在结果弹窗上时，第一次 Escape 只关灯箱；app.js 已经处理过
+        // 并 preventDefault，这里不能再把底下的结果弹窗一起关掉。
+        if (event.defaultPrevented) return;
+        const lightbox = $("lightbox");
+        if (lightbox && !lightbox.classList.contains("hidden")) return;
         if (openModalNode === picker) {
           closePicker();
           return;
         }
-        if (openModalNode === results) closeResults();
+        if (openModalNode === results) {
+          closeResults();
+          return;
+        }
+        if (openModalNode === bulk) closeBulk();
         return;
       }
 
@@ -1619,6 +2132,10 @@
     const act = action.getAttribute("data-act");
     if (act === "remove-ref") {
       removeRef(row, Number(action.getAttribute("data-ref-index")));
+      return;
+    }
+    if (act === "make-source") {
+      makeSourceRef(row, Number(action.getAttribute("data-ref-index")));
       return;
     }
     if (act === "upload") {
@@ -1666,6 +2183,10 @@
     }
     if (act === "duplicate") {
       duplicateRows([row]);
+      return;
+    }
+    if (act === "rerun") {
+      rerunRow(row);
       return;
     }
     if (act === "delete") {
@@ -1724,7 +2245,7 @@
       row.prompt = event.target.value;
       const hasPrompt = !!row.prompt.trim();
       autoGrow(event.target);
-      saveRows();
+      scheduleSaveRows();
       updateToolbar();
       updateFooter();
       if (hadPrompt !== hasPrompt) updateStatusCell(row);
@@ -1744,20 +2265,47 @@
 
   function onRowFocusIn(event) {
     const row = rowFromEvent(event);
-    if (row) state.activeRowId = row.id;
+    if (!row) return;
+    state.activeRowId = row.id;
+    if (event.target.getAttribute("data-role") === "count") {
+      // 记住进入输入框前的次数，Escape 可以撤销这次输入
+      event.target.dataset.prevCount = String(row.count);
+    }
   }
 
   function onRowKeyDown(event) {
     const row = rowFromEvent(event);
     if (!row) return;
     const role = event.target.getAttribute("data-role");
+    // Alt+↑/↓ 调顺序：和表格软件的习惯一致，也不占界面空间
+    if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      if (event.target.tagName === "SELECT") return;
+      event.preventDefault();
+      moveRow(row, event.key === "ArrowUp" ? -1 : 1);
+      return;
+    }
+    if (role === "prompt" && (event.ctrlKey || event.metaKey) && event.key === "Enter") {
+      event.preventDefault();
+      submitRows();
+      return;
+    }
+    if (role === "prompt" && event.altKey && event.key === "Enter") {
+      event.preventDefault();
+      addRowAfter(row);
+      return;
+    }
     if (role === "count" && event.key === "Enter") {
       setCount(row, event.target.value);
       event.target.blur();
       return;
     }
     if (role === "count" && event.key === "Escape") {
-      event.target.value = String(row.count);
+      const prev = Number(event.target.dataset.prevCount);
+      if (Number.isFinite(prev) && prev >= 1) {
+        setCount(row, prev);
+      } else {
+        event.target.value = String(row.count);
+      }
       event.target.blur();
       return;
     }
@@ -1842,10 +2390,24 @@
         })
       );
       render();
-      // 价格和余额都不该挡住界面：上游偶尔十几秒才回，后台补齐即可
-      loadPrices();
-      fetchCredit();
-      if (state.jobId) await restoreJob();
+      // 价格和余额都不该挡住界面：上游偶尔十几秒才回，后台补齐即可。
+      // 还没填 API Key 时这两个接口必然失败，直接跳过，少两次报错请求。
+      const hasApiKey = !state.settings || state.settings.api_key_set !== false;
+      if (hasApiKey) {
+        loadPrices();
+        fetchCredit();
+      } else {
+        state.prices = {};
+        state.credit = null;
+        updateFooter();
+      }
+      if (state.jobId) {
+        await restoreJob();
+      } else {
+        // 上次任务 id 丢了但行还停在「提交中 / 生成中」：恢复成可编辑的就绪态
+        const recovered = state.rows.some(rowIsActive) ? recoverActiveRows() : 0;
+        if (recovered) toast(`${recovered} 行上次任务已结束，已恢复为就绪`);
+      }
       state.initialized = true;
       document.querySelectorAll(".bh-prompt").forEach(autoGrow);
       refreshIcons();
@@ -1878,7 +2440,10 @@
   }
 
   window.addEventListener("hashchange", applyRoute);
-  window.addEventListener("beforeunload", () => stopPolling());
+  window.addEventListener("beforeunload", () => {
+    flushRows();
+    stopPolling();
+  });
   window.addEventListener("DOMContentLoaded", () => {
     applyRoute();
     refreshIcons();

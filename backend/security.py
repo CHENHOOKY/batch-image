@@ -36,7 +36,9 @@ ALLOWED_HOSTNAMES: frozenset[str] = frozenset(
 _PUBLIC_PREFIXES: tuple[str, ...] = (
     "/index.html",
     "/styles.css",
+    "/baihuo.css",
     "/app.js",
+    "/baihuo.js",
     "/lucide.min.js",
     "/favicon.svg",
 )

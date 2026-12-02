@@ -11,7 +11,8 @@ from fastapi import FastAPI, HTTPException
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 
-from .api_client import NoovaApiError, NoovaClient
+from . import __version__
+from .api_client import NoovaApiError, NoovaClient, assert_public_peer
 from .config import (
     BASE_DIR,
     MODELS,
@@ -20,7 +21,7 @@ from .config import (
     load_settings,
     public_settings,
     save_settings,
-    validate_external_http_url,
+    validate_external_http_url_async,
 )
 from .job_manager import job_manager
 from .models import (
@@ -36,7 +37,7 @@ from . import uploads as image_store
 
 ensure_dirs()
 
-app = FastAPI(title="批量出图", version="1.10.0")
+app = FastAPI(title="批量出图", version=__version__)
 frontend_dir = BASE_DIR / "frontend"
 
 # 静态资源只允许按白名单访问。资源 URL 会带上内容指纹，避免浏览器在新包首次
@@ -212,7 +213,10 @@ async def _run_file_picker(session_id: str, title: str, initial: str) -> None:
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return {"ok": True, "service": "batch-image", "version": "1.9.0"}
+    return {"ok": True, "service": "batch-image", "version": __version__}
+
+
+_settings_lock = asyncio.Lock()
 
 
 @app.get("/api/settings")
@@ -222,15 +226,32 @@ async def get_settings() -> ApiResponse:
 
 @app.put("/api/settings")
 async def update_settings(body: SettingsUpdate) -> ApiResponse:
-    current = load_settings()
     patch = body.model_dump(exclude_none=True)
+    clear_api_key = bool(patch.pop("clear_api_key", False))
 
-    # empty api_key means "keep existing key"
-    if "api_key" in patch and not str(patch.get("api_key") or "").strip():
+    # 空 api_key 仍然表示“保持原 Key”；显式 clear_api_key=true 才清除。
+    if clear_api_key:
+        patch["api_key"] = ""
+    elif "api_key" in patch and not str(patch.get("api_key") or "").strip():
         patch.pop("api_key", None)
 
-    current.update(patch)
-    save_settings(current)
+    for field_name, label in (("base_url", "API Base URL"), ("image_proxy_url", "图床 API URL")):
+        value = patch.get(field_name)
+        if value is None or not str(value).strip():
+            continue
+        try:
+            patch[field_name] = await validate_external_http_url_async(
+                str(value),
+                field_name=label,
+                require_https=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async with _settings_lock:
+        current = load_settings()
+        current.update(patch)
+        save_settings(current)
     return ApiResponse(message="设置已保存", data=public_settings(current))
 
 
@@ -286,20 +307,26 @@ async def get_model_prices() -> ApiResponse:
     import httpx
 
     now = time.monotonic()
-    cached = _price_cache.get("prices")
-    if isinstance(cached, dict) and now - float(_price_cache.get("at") or 0) < _PRICE_CACHE_TTL:
-        return ApiResponse(message="获取模型价格成功（缓存）", data={"prices": cached})
-
     settings = load_settings()
     try:
-        base_url = validate_external_http_url(
+        base_url = await validate_external_http_url_async(
             str(settings.get("base_url") or "https://noova.vip"),
             field_name="API Base URL",
+            require_https=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     api_key = str(settings.get("api_key") or "").strip()
+    cache_key = f"{base_url}|{api_key}"
+    cached = _price_cache.get("prices")
+    if (
+        _price_cache.get("key") == cache_key
+        and isinstance(cached, dict)
+        and now - float(_price_cache.get("at") or 0) < _PRICE_CACHE_TTL
+    ):
+        return ApiResponse(message="获取模型价格成功（缓存）", data={"prices": cached})
+
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
     try:
@@ -309,9 +336,12 @@ async def get_model_prices() -> ApiResponse:
             trust_env=False,
         ) as client:
             resp = await client.get(f"{base_url}/api/models", headers=headers)
+            assert_public_peer(resp, "模型列表服务")
             if 300 <= resp.status_code < 400:
                 raise HTTPException(status_code=502, detail="模型列表服务发生重定向，请检查 API Base URL")
             payload = resp.json()
+    except NoovaApiError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except httpx.ConnectError as exc:
         raise HTTPException(status_code=502, detail="无法连接到模型列表服务，请检查网络") from exc
     except httpx.TimeoutException as exc:
@@ -349,6 +379,7 @@ async def get_model_prices() -> ApiResponse:
         }
 
     _price_cache["prices"] = prices
+    _price_cache["key"] = cache_key
     _price_cache["at"] = now
     return ApiResponse(message="获取模型价格成功", data={"prices": prices})
 
@@ -510,7 +541,10 @@ async def image_thumb(path: str, size: int = 96) -> FileResponse:
     return FileResponse(
         target,
         media_type=media_type,
-        headers={"Cache-Control": "no-store"},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -523,7 +557,10 @@ async def image_raw(path: str) -> FileResponse:
     return FileResponse(
         target,
         media_type=media_type,
-        headers={"Cache-Control": "no-store"},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -621,9 +658,10 @@ async def get_credit() -> ApiResponse:
     settings = load_settings()
     api_key = str(settings.get("api_key") or "").strip()
     try:
-        base_url = validate_external_http_url(
+        base_url = await validate_external_http_url_async(
             str(settings.get("base_url") or "https://noova.vip"),
             field_name="API Base URL",
+            require_https=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -641,9 +679,12 @@ async def get_credit() -> ApiResponse:
                 f"{base_url}/api/v1/credit",
                 headers={"Authorization": f"Bearer {api_key}"},
             )
+            assert_public_peer(resp, "积分服务")
             if 300 <= resp.status_code < 400:
                 raise HTTPException(status_code=502, detail="积分服务发生重定向，请检查 API Base URL")
             data = resp.json()
+    except NoovaApiError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except httpx.ConnectError as exc:
         raise HTTPException(status_code=502, detail="无法连接到积分服务，请检查网络") from exc
     except httpx.TimeoutException as exc:
@@ -729,6 +770,7 @@ async def index() -> HTMLResponse:
             # 令牌只靠同源策略保护，禁止被任意站点嵌套以防点击劫持
             "X-Frame-Options": "DENY",
             "Content-Security-Policy": "frame-ancestors 'none'",
+            "X-Content-Type-Options": "nosniff",
         },
     )
 
@@ -751,5 +793,8 @@ async def static_asset(asset: str) -> FileResponse:
         media_type=media_type,
         # The fingerprint handles cross-version caching.  no-store also protects
         # users upgrading from older packages that referenced bare /app.js paths.
-        headers={"Cache-Control": "no-store, max-age=0"},
+        headers={
+            "Cache-Control": "no-store, max-age=0",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
