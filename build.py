@@ -46,7 +46,9 @@ def _strip_config_dirs() -> list[str]:
 
 def _make_zip() -> None:
     ZIP_PATH.unlink(missing_ok=True)
-    archive_root = DIST.parent
+    # 以 dist 目录为根，压缩包里直接是 batch_image_dist\...，解压即可用；
+    # 以前用项目根会在里面多套一层 dist\，用户得点两层才找到 exe。
+    archive_root = DIST_DIR.parent
     with zipfile.ZipFile(ZIP_PATH, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(DIST_DIR.rglob("*")):
             if path.is_file():

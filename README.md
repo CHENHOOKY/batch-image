@@ -187,7 +187,8 @@ Windows 也可以直接双击 `start.bat`：依赖已装好时不会再跑 pip�
 
 **双击 `build.bat` 即可**，它会自动完成：找 Python、安装依赖和 PyInstaller、清理旧产物、
 执行打包、检查分发目录里没有混入配置文件、最后压缩成 `dist/批量出图-免安装版-<日期>.zip`
-并复查压缩包内不含 `settings.json` / `jobs.json`。
+并复查压缩包内不含 `settings.json` / `jobs.json`。压缩包以 `dist` 为根，里面直接是
+`batch_image_dist\`，解压后双击 `batch_image_dist\batch_image.exe` 即可。
 
 也可以手动执行：
 
