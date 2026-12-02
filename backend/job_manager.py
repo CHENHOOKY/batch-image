@@ -84,6 +84,9 @@ class JobTask:
     output_dir: str
     extra_image_1: str = ""
     extra_image_2: str = ""
+    # 「百货」行的全部参考图（不含 image_path 那一张），张数不限。
+    # 为空时沿用 extra_image_1 / extra_image_2：批量出图与旧任务记录都走那条路。
+    ref_images: list[str] = field(default_factory=list)
     status: TaskStatus = "pending"
     message: str = ""
     remote_task_id: str | None = None
@@ -110,6 +113,7 @@ class JobTask:
             "output_dir": self.output_dir,
             "extra_image_1": self.extra_image_1,
             "extra_image_2": self.extra_image_2,
+            "ref_images": list(self.ref_images),
             "status": self.status,
             "message": self.message,
             "remote_task_id": self.remote_task_id,
@@ -140,6 +144,7 @@ class JobTask:
             output_dir=str(data.get("output_dir") or ""),
             extra_image_1=str(data.get("extra_image_1") or ""),
             extra_image_2=str(data.get("extra_image_2") or ""),
+            ref_images=[str(item) for item in (data.get("ref_images") or []) if str(item).strip()],
             status=data.get("status") or "pending",
             message=str(data.get("message") or ""),
             remote_task_id=data.get("remote_task_id"),
@@ -153,6 +158,17 @@ class JobTask:
             image_size=str(data.get("image_size") or ""),
             output_name=str(data.get("output_name") or ""),
         )
+
+
+def task_ref_images(task: JobTask) -> list[str]:
+    """任务的全部固定参考图路径（不含目标图本身），顺序与行里一致。
+
+    「百货」行的参考图张数不限，存在 ref_images 里；批量出图与旧任务记录只有
+    extra_image_1 / extra_image_2，退回按这两张处理。
+    """
+    if task.ref_images:
+        return [path for path in task.ref_images if path]
+    return [path for path in (task.extra_image_1, task.extra_image_2) if path]
 
 
 @dataclass
@@ -891,9 +907,7 @@ class JobManager:
                 ref_paths.append(
                     assert_row_reference(Path(raw_path), field_name=f"第 {index + 1} 行参考图")
                 )
-            if len(ref_paths) > 3:
-                ref_paths = ref_paths[:3]
-
+            # 参考图张数不限：最后一张当目标图（输出按它命名），其余全部作为固定参考图。
             source_path = ref_paths[-1] if ref_paths else None
             extra_paths = ref_paths[:-1] if ref_paths else []
 
@@ -924,6 +938,7 @@ class JobManager:
                         output_dir=str(row_dir.resolve()),
                         extra_image_1=str(extra_paths[0]) if len(extra_paths) > 0 else "",
                         extra_image_2=str(extra_paths[1]) if len(extra_paths) > 1 else "",
+                        ref_images=[str(path) for path in extra_paths],
                         row_key=row_key,
                         row_index=index,
                         model=model,
@@ -1206,7 +1221,7 @@ class JobManager:
             # Do not touch tasks that already finished (e.g. on retry runs)
             if task.status in {"success", "failed", "cancelled"}:
                 continue
-            for raw_path in (task.extra_image_1, task.extra_image_2):
+            for raw_path in task_ref_images(task):
                 if raw_path and raw_path not in fixed_url_lookup:
                     try:
                         task.status = "uploading"
@@ -1220,7 +1235,7 @@ class JobManager:
                         for t in job.tasks:
                             if t.status == "success":
                                 continue
-                            if t.extra_image_1 == raw_path or t.extra_image_2 == raw_path:
+                            if raw_path in task_ref_images(t):
                                 t.status = "failed"
                                 t.message = "固定参考图上传失败：" + clip(exc)
                         await self._save_jobs()
@@ -1288,7 +1303,7 @@ class JobManager:
 
             # Build fixed_url_list from pre-uploaded lookup
             fixed_url_list: list[str] = []
-            for raw_path in (task.extra_image_1, task.extra_image_2):
+            for raw_path in task_ref_images(task):
                 if raw_path and raw_path in fixed_url_lookup:
                     fixed_url_list.append(fixed_url_lookup[raw_path])
 

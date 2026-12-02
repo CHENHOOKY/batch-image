@@ -9,7 +9,6 @@
 
   const STORAGE_KEY = "batch-image-baihuo-v1";
   const MAX_ROWS = 50;
-  const MAX_REFS = 3;
   const MAX_COUNT = 50;
   const MAX_FILE_BYTES = 25 * 1024 * 1024;
   //: 缩略图加载前的透明占位，避免出现浏览器默认的破图图标
@@ -216,7 +215,6 @@
       refs: Array.isArray(seed.refs)
         ? seed.refs
             .filter((ref) => ref && ref.path)
-            .slice(0, MAX_REFS)
             .map((ref) => ({ path: String(ref.path), name: String(ref.name || basename(ref.path)) }))
         : [],
       status: ["ready", "submitting", "generating", "success", "failed", "cancelled"].includes(seed.status)
@@ -376,7 +374,7 @@
       )
       .join("");
 
-    const empty = row.refs.length ? "" : `<div class="bh-ref-empty">拖入 / 粘贴图片，最多 3 张</div>`;
+    const empty = row.refs.length ? "" : `<div class="bh-ref-empty">拖入 / 粘贴图片，张数不限</div>`;
     const busy = state.refBusyRowId === row.id ? " is-busy" : "";
     const pathOpen = state.pathRowId === row.id;
     const pathForm = pathOpen
@@ -881,16 +879,11 @@
       toast("只支持图片文件", "error");
       return;
     }
-    const room = MAX_REFS - row.refs.length;
-    if (room <= 0) {
-      toast(`每行最多 ${MAX_REFS} 张参考图`, "error");
-      return;
-    }
     state.refBusyRowId = row.id;
     render();
     let added = 0;
     try {
-      for (const file of images.slice(0, room)) {
+      for (const file of images) {
         if (file.size > MAX_FILE_BYTES) {
           toast(`${file.name} 超过 25MB，已跳过`, "error");
           continue;
@@ -929,10 +922,6 @@
     }
     if (!/\.(png|jpe?g|webp|bmp)$/i.test(path)) {
       toast("只支持 png / jpg / webp / bmp 图片", "error");
-      return;
-    }
-    if (row.refs.length >= MAX_REFS) {
-      toast(`每行最多 ${MAX_REFS} 张参考图`, "error");
       return;
     }
     if (row.refs.some((ref) => ref.path === path)) {
@@ -1036,7 +1025,7 @@
     const node = $("bh-picker-status");
     const row = state.rows.find((item) => item.id === state.picker.rowId);
     if (!node || !row) return;
-    node.textContent = `本行 ${row.refs.length}/${MAX_REFS} 张`;
+    node.textContent = `本行 ${row.refs.length} 张`;
   }
 
   function openModal(node, focusNode) {
@@ -1069,10 +1058,6 @@
     const path = button.getAttribute("data-path");
     const name = button.getAttribute("data-name") || basename(path);
     if (!path) return;
-    if (row.refs.length >= MAX_REFS) {
-      toast(`每行最多 ${MAX_REFS} 张参考图`, "error");
-      return;
-    }
     if (row.refs.some((ref) => ref.path === path)) return;
     row.refs.push({ path, name });
     saveRows();

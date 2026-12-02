@@ -197,7 +197,7 @@ class RowCreate(BaseModel):
     image_size: str = ""
     quality: str = ""
     count: int = Field(default=1, ge=1, le=50)
-    refs: list[RowReference] = Field(default_factory=list, max_length=3)
+    refs: list[RowReference] = Field(default_factory=list)
 
     @field_validator("prompt")
     @classmethod
