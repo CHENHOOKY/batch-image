@@ -31,6 +31,8 @@
   const state = {
     rows: [],
     selected: new Set(),
+    // 百货全局保存地址（空 = 回退到设置里的输出目录\百货）
+    outputDir: "",
     models: FALLBACK_MODELS,
     prices: {},
     settings: null,
@@ -212,6 +214,8 @@
       size,
       count: clampCount(seed.count),
       prompt: String(seed.prompt || ""),
+      // 本行专属保存地址（空 = 跟随百货全局地址）
+      outputDir: String(seed.outputDir || ""),
       refs: Array.isArray(seed.refs)
         ? seed.refs
             .filter((ref) => ref && ref.path)
@@ -247,15 +251,16 @@
     }
     if (Array.isArray(parsed)) {
       // 早期结构：直接存了数组
-      return { rows: parsed.map((item) => makeRow(item)), jobId: null };
+      return { rows: parsed.map((item) => makeRow(item)), jobId: null, outputDir: "" };
     }
     if (parsed && Array.isArray(parsed.rows)) {
       return {
         rows: parsed.rows.map((item) => makeRow(item)),
         jobId: parsed.jobId ? String(parsed.jobId) : null,
+        outputDir: parsed.outputDir ? String(parsed.outputDir) : "",
       };
     }
-    return { rows: null, jobId: null };
+    return { rows: null, jobId: null, outputDir: "" };
   }
 
   function saveRows() {
@@ -270,6 +275,7 @@
             size: row.size,
             count: row.count,
             prompt: row.prompt,
+            outputDir: row.outputDir,
             refs: row.refs,
             status: row.status,
             message: row.message,
@@ -277,6 +283,7 @@
             outputs: row.outputs,
           })),
           jobId: state.jobId,
+          outputDir: state.outputDir,
           savedAt: Date.now(),
         })
       );
@@ -331,7 +338,9 @@
     submitLabel: $("bh-submit-label"),
     cancel: $("bh-cancel"),
     cost: $("bh-cost-text"),
-    outputPath: $("bh-output-path"),
+    outputDir: $("bh-output-dir"),
+    outputPick: $("bh-output-pick"),
+    outputClear: $("bh-output-clear"),
     toast: $("bh-toast"),
     fileInput: $("bh-file-input"),
   };
@@ -342,10 +351,54 @@
     ).join("");
   }
 
+  // 模型价格与「批量出图」页对齐：下拉里带（N积分/次），选中后下面再标一次
+  function modelPriceText(modelId) {
+    const entry = state.prices && state.prices[modelId];
+    if (!entry) return "";
+    const text = entry.price_text || entry.priceText;
+    if (typeof text === "string" && text.trim()) return text.trim();
+    const once = Number(entry.price_once);
+    if (entry.price_type === "per_request" && Number.isFinite(once) && once > 0) {
+      return `${once} 积分/次`;
+    }
+    return "";
+  }
+
+  function versionOptionLabel(modelId) {
+    const price = modelPriceText(modelId);
+    return price ? `${modelId}（${price}）` : modelId;
+  }
+
   function versionOptionsHtml(row) {
     return modelsOf(providerOf(row.model))
-      .map((item) => `<option value="${escapeHtml(item.id)}"${item.id === row.model ? " selected" : ""}>${escapeHtml(item.id)}</option>`)
+      .map((item) => `<option value="${escapeHtml(item.id)}"${item.id === row.model ? " selected" : ""}>${escapeHtml(versionOptionLabel(item.id))}</option>`)
       .join("");
+  }
+
+  function priceHintText(modelId) {
+    const price = modelPriceText(modelId);
+    // 价格没取到就留空，和「批量出图」页一致；页脚会提示「部分模型价格未知」
+    return price ? `当前价格：${price}` : "";
+  }
+
+  // 价格是异步补齐的：只改选项文字和提示，不重绘表格，避免打断正在输入的内容
+  function refreshPriceLabels() {
+    if (!el.rows) return;
+    state.rows.forEach((row) => {
+      const tr = el.rows.querySelector(`tr[data-row-id="${CSS.escape(row.id)}"]`);
+      if (!tr) return;
+      const select = tr.querySelector('[data-role="version"]');
+      if (select) {
+        Array.from(select.options).forEach((option) => {
+          option.textContent = versionOptionLabel(option.value);
+        });
+      }
+      const hint = tr.querySelector(".bh-model-price");
+      if (hint) {
+        hint.textContent = priceHintText(row.model);
+        hint.classList.toggle("is-unknown", !modelPriceText(row.model));
+      }
+    });
   }
 
   function ratioOptionsHtml(row) {
@@ -501,6 +554,7 @@
           <select class="bh-select" data-role="version" aria-label="第 ${index + 1} 行模型版本">
             ${versionOptionsHtml(row)}
           </select>
+          <span class="bh-model-price${modelPriceText(row.model) ? "" : " is-unknown"}">${escapeHtml(priceHintText(row.model))}</span>
         </td>
         <td class="bh-cell-prompt">
           <textarea class="bh-prompt" data-role="prompt" spellcheck="false" placeholder="描述这张商品图：主体、场景、光线、构图…">${escapeHtml(row.prompt)}</textarea>
@@ -527,6 +581,19 @@
             </button>
           </div>
         </td>
+        <td class="bh-cell-out" data-label="保存到">
+          <div class="bh-out-pick">
+            <input class="bh-out-input" type="text" spellcheck="false" data-role="row-output"
+                   value="${escapeHtml(row.outputDir || "")}"
+                   placeholder="跟随全局"
+                   title="${escapeHtml(row.outputDir || "留空则保存到百货全局地址")}"
+                   aria-label="第 ${index + 1} 行保存目录" />
+            <button class="bh-icon-btn${row.outputDir ? " is-set" : ""}" type="button" data-act="pick-out"
+                    title="选择保存文件夹" aria-label="选择第 ${index + 1} 行保存文件夹">
+              <i data-lucide="folder"></i>
+            </button>
+          </div>
+        </td>
         <td class="bh-cell-status">${statusHtml(row)}</td>
         <td class="bh-cell-actions">${actionsHtml(row)}</td>
       </tr>`;
@@ -534,7 +601,7 @@
 
   function addRowHtml() {
     return `<tr class="bh-add-row">
-      <td colspan="11">
+      <td colspan="12">
         <button type="button" data-act="add-row">
           <i data-lucide="plus"></i>
           <span>新增 1 行</span>
@@ -638,10 +705,16 @@
       el.cost.textContent = `本次预估：${will} 张${credits}${unknownText} / 当前余额：${balance}`;
     }
 
-    if (el.outputPath) {
-      const dir = state.settings && state.settings.output_dir;
-      el.outputPath.textContent = dir ? `输出至 ${dir}` : "输出至 默认输出目录（可在设置中修改）";
-      el.outputPath.title = dir || "";
+    if (el.outputDir) {
+      // 正在输入时不要用状态值覆盖，否则每敲一个字都会被打回去
+      if (document.activeElement !== el.outputDir) {
+        el.outputDir.value = state.outputDir || "";
+      }
+      const fallback = state.settings && state.settings.output_dir;
+      el.outputDir.placeholder = fallback
+        ? `默认：${fallback}\\百货`
+        : "默认：设置里的输出目录\\百货";
+      el.outputDir.title = state.outputDir || (fallback ? `${fallback}\\百货` : "");
     }
   }
 
@@ -740,6 +813,7 @@
         size: row.size,
         count: row.count,
         prompt: row.prompt,
+        outputDir: row.outputDir,
         refs: row.refs,
       });
       const index = state.rows.findIndex((item) => item.id === row.id);
@@ -949,6 +1023,58 @@
     }
     event.preventDefault();
     addFiles(row, files);
+  }
+
+  /* ---------- 保存地址：全局 / 单行 ---------- */
+
+  // 和 app.js 里的 pickFolder 一样：先开原生对话框，再轮询取结果
+  async function pickFolder(title, initial) {
+    const start = await bhApi("/api/folder/pick", {
+      method: "POST",
+      body: JSON.stringify({ title: title || "选择保存文件夹", initial: (initial || "").trim() }),
+    });
+    const sessionId = start && start.data && start.data.session_id;
+    if (!sessionId) throw new Error("无法打开文件夹选择窗口");
+    for (let i = 0; i < 240; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const res = await bhApi(`/api/pick/${sessionId}`);
+      const data = (res && res.data) || {};
+      if (!data.done) continue;
+      if (data.cancelled || !data.path) return "";
+      return data.path;
+    }
+    throw new Error("选择文件夹超时");
+  }
+
+  async function pickGlobalOutput() {
+    try {
+      const path = await pickFolder("选择百货全局保存文件夹", state.outputDir);
+      if (!path) return;
+      state.outputDir = path;
+      saveRows();
+      updateFooter();
+      toast("百货全局保存地址已更新");
+    } catch (err) {
+      toast(err.message || String(err), "error");
+    }
+  }
+
+  async function pickRowOutput(row) {
+    if (!row) return;
+    try {
+      const index = state.rows.indexOf(row);
+      const path = await pickFolder(
+        `选择第 ${index + 1} 行保存文件夹`,
+        row.outputDir || state.outputDir
+      );
+      if (!path) return;
+      row.outputDir = path;
+      saveRows();
+      render();
+      toast(`第 ${index + 1} 行保存地址已更新`);
+    } catch (err) {
+      toast(err.message || String(err), "error");
+    }
   }
 
   /* ---------- 画廊 / 已用图片 ---------- */
@@ -1187,7 +1313,8 @@
     updateFooter();
 
     const payload = {
-      output_dir: (state.settings && state.settings.output_dir) || "",
+      // 百货全局保存地址；留空时后端回退到「设置里的输出目录\百货」
+      output_dir: String(state.outputDir || "").trim(),
       concurrency: (state.settings && state.settings.concurrency) || 6,
       rows: target.map((row) => ({
         key: row.id,
@@ -1197,6 +1324,8 @@
         aspect_ratio: row.ratio,
         image_size: row.size || "",
         count: row.count,
+        // 本行专属地址；留空则跟随百货全局地址
+        output_dir: String(row.outputDir || "").trim(),
         refs: row.refs.map((ref) => ({ path: ref.path })),
       })),
     };
@@ -1415,6 +1544,8 @@
     } catch (_) {
       state.prices = {};
     }
+    // 价格是后补的：把每行的模型选项与价格提示刷一遍
+    refreshPriceLabels();
     updateFooter();
   }
 
@@ -1460,6 +1591,21 @@
     }
     if (el.submit) el.submit.addEventListener("click", submitRows);
     if (el.cancel) el.cancel.addEventListener("click", cancelJob);
+    if (el.outputDir) {
+      el.outputDir.addEventListener("input", () => {
+        state.outputDir = el.outputDir.value;
+        saveRows();
+      });
+    }
+    if (el.outputPick) el.outputPick.addEventListener("click", pickGlobalOutput);
+    if (el.outputClear) {
+      el.outputClear.addEventListener("click", () => {
+        state.outputDir = "";
+        saveRows();
+        updateFooter();
+        toast("已清除百货全局保存地址，改用设置里的输出目录");
+      });
+    }
     const openSettings = $("bh-open-settings");
     if (openSettings) {
       openSettings.addEventListener("click", () => {
@@ -1649,6 +1795,10 @@
       setCount(row, row.count + 1);
       return;
     }
+    if (act === "pick-out") {
+      pickRowOutput(row);
+      return;
+    }
     if (act === "duplicate") {
       duplicateRows([row]);
       return;
@@ -1697,6 +1847,14 @@
     }
     if (role === "count") {
       setCount(row, event.target.value);
+      return;
+    }
+    if (role === "row-output") {
+      // 边输边存，失焦后由 render 统一走 makeRow 规整
+      row.outputDir = event.target.value;
+      const input = event.target;
+      input.title = input.value.trim() || "留空则保存到百货全局地址";
+      saveRows();
     }
   }
 
@@ -1817,6 +1975,7 @@
       const stored = loadStored();
       state.rows = stored.rows || [makeRow(), makeRow(), makeRow()];
       state.jobId = stored.jobId || null;
+      state.outputDir = stored.outputDir || "";
       render();
       await Promise.allSettled([loadMeta(), loadSettings()]);
       // 模型列表可能刚刚换成新的，兜底修正行内模型与比例

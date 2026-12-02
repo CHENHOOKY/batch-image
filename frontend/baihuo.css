@@ -176,7 +176,7 @@ html[data-theme="dark"] {
 
 .bh-table {
   width: 100%;
-  min-width: 1240px;
+  min-width: 1385px;
   table-layout: fixed;
   border-collapse: separate;
   border-spacing: 0;
@@ -220,6 +220,10 @@ html[data-theme="dark"] {
 
 .bh-w-count {
   width: 96px;
+}
+
+.bh-w-out {
+  width: 142px;
 }
 
 .bh-w-status {
@@ -390,6 +394,25 @@ html[data-theme="dark"] {
   padding-left: 21px;
 }
 
+/* 模型价格：跟着「批量出图」页展示，价格没取到时给中性提示 */
+.bh-model-price {
+  display: block;
+  margin-top: 4px;
+  padding-left: 2px;
+  overflow: hidden;
+  color: var(--ok);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bh-model-price.is-unknown {
+  color: var(--muted);
+  font-weight: 500;
+}
+
 .bh-provider-dot {
   position: absolute;
   top: 50%;
@@ -505,6 +528,56 @@ html[data-theme="dark"] {
 .bh-count-input[type="number"] {
   appearance: textfield;
   -moz-appearance: textfield;
+}
+
+/* ---------- 保存地址（单行） ---------- */
+
+.bh-out-pick {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.bh-out-input {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 7px;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.bh-out-input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.bh-out-input:hover {
+  border-color: var(--line-strong);
+}
+
+.bh-out-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+  outline: none;
+}
+
+.bh-out-pick .bh-icon-btn {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+}
+
+.bh-out-pick .bh-icon-btn.is-set {
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: var(--primary-line);
 }
 
 /* ---------- 参考图 ---------- */
@@ -901,6 +974,39 @@ html[data-theme="dark"] {
   white-space: nowrap;
 }
 
+.bh-output-label {
+  flex: 0 0 auto;
+  color: var(--ink-soft);
+  font-weight: 650;
+}
+
+.bh-output-input {
+  width: min(360px, 38vw);
+  height: 26px;
+  padding: 0 8px;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.bh-output-input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.bh-output-input:hover {
+  border-color: var(--line-strong);
+}
+
+.bh-output-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+  outline: none;
+}
+
 .bh-link {
   padding: 0;
   color: var(--primary);
@@ -1226,11 +1332,11 @@ html[data-theme="dark"] {
 
 @media (max-width: 1180px) {
   .bh-table {
-    min-width: 1160px;
+    min-width: 1310px;
   }
 
   .bh-w-refs {
-    width: 250px;
+    width: 230px;
   }
 
   .bh-w-version {
@@ -1362,11 +1468,16 @@ html[data-theme="dark"] {
     grid-area: 4 / 5 / 5 / 7;
   }
 
+  .bh-cell-out {
+    grid-area: 5 / 1 / 6 / 7;
+  }
+
   .bh-cell-model::before,
   .bh-cell-version::before,
   .bh-cell-ratio::before,
   .bh-cell-res::before,
-  .bh-cell-count::before {
+  .bh-cell-count::before,
+  .bh-cell-out::before {
     display: block;
     margin-bottom: 5px;
     color: var(--muted);
@@ -1434,6 +1545,15 @@ html[data-theme="dark"] {
   .bh-output span {
     max-width: 100%;
   }
+
+  .bh-output {
+    flex-wrap: wrap;
+  }
+
+  .bh-output-input {
+    width: 100%;
+    flex: 1 1 100%;
+  }
 }
 
 @media (max-width: 600px) {
@@ -1467,6 +1587,10 @@ html[data-theme="dark"] {
 
   .bh-cell-count {
     grid-area: 5 / 3 / 6 / 5;
+  }
+
+  .bh-cell-out {
+    grid-area: 6 / 1 / 7 / 5;
   }
 
   .bh-toolbar-group {

@@ -840,10 +840,19 @@ class JobManager:
             raise ValueError(f"已有任务正在运行：{active.id}，请等待完成或先取消")
 
         settings = load_settings()
-        output_raw = str(payload.get("output_dir") or settings.get("output_dir") or "").strip()
-        if not output_raw:
-            raise ValueError("请先在设置中配置输出文件夹")
-        output_base = assert_safe_directory(Path(output_raw), field_name="输出文件夹") / "百货"
+        # 百货全局保存地址：显式给了就用它本身；没给才回退到「设置里的输出目录\百货」
+        global_output_raw = str(payload.get("output_dir") or "").strip()
+        if global_output_raw:
+            output_base = assert_safe_directory(
+                Path(global_output_raw), field_name="百货保存地址"
+            )
+        else:
+            fallback_raw = str(settings.get("output_dir") or "").strip()
+            if not fallback_raw:
+                raise ValueError("请先设置百货保存地址（或在设置里配置输出文件夹）")
+            output_base = assert_safe_directory(
+                Path(fallback_raw), field_name="输出文件夹"
+            ) / "百货"
         output_base.mkdir(parents=True, exist_ok=True)
 
         concurrency = int(payload.get("concurrency") or settings.get("concurrency") or 6)
@@ -912,7 +921,14 @@ class JobManager:
             extra_paths = ref_paths[:-1] if ref_paths else []
 
             prompt_name = folder_name_from_prompt(prompt, 32)
-            row_dir = output_base / f"行{index + 1}-{prompt_name}"
+            # 行级保存地址优先：单独指定时直接写进该目录，不再套「行N-提示词」子目录
+            row_output_raw = str(row.get("output_dir") or "").strip()
+            if row_output_raw:
+                row_dir = assert_safe_directory(
+                    Path(row_output_raw), field_name=f"第 {index + 1} 行保存地址"
+                )
+            else:
+                row_dir = output_base / f"行{index + 1}-{prompt_name}"
             row_dir.mkdir(parents=True, exist_ok=True)
 
             row_key = str(row.get("key") or "").strip() or uuid.uuid4().hex[:12]
