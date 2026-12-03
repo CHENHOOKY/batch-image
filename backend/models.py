@@ -205,7 +205,14 @@ class RowCreate(BaseModel):
     image_size: str = ""
     quality: str = ""
     count: int = Field(default=1, ge=1, le=50)
-    refs: list[RowReference] = Field(default_factory=list, max_length=3)
+    # 本行结果保存目录；留空表示跟随百货全局保存地址
+    output_dir: str = Field(default="", max_length=4096)
+    refs: list[RowReference] = Field(default_factory=list)
+
+    @field_validator("output_dir")
+    @classmethod
+    def clean_output_dir(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("prompt")
     @classmethod

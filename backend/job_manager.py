@@ -93,6 +93,9 @@ class JobTask:
     output_dir: str
     extra_image_1: str = ""
     extra_image_2: str = ""
+    # 「百货」行的全部参考图（不含 image_path 那一张），张数不限。
+    # 为空时沿用 extra_image_1 / extra_image_2：批量出图与旧任务记录都走那条路。
+    ref_images: list[str] = field(default_factory=list)
     status: TaskStatus = "pending"
     message: str = ""
     remote_task_id: str | None = None
@@ -119,6 +122,7 @@ class JobTask:
             "output_dir": self.output_dir,
             "extra_image_1": self.extra_image_1,
             "extra_image_2": self.extra_image_2,
+            "ref_images": list(self.ref_images),
             "status": self.status,
             "message": self.message,
             "remote_task_id": self.remote_task_id,
@@ -149,6 +153,7 @@ class JobTask:
             output_dir=str(data.get("output_dir") or ""),
             extra_image_1=str(data.get("extra_image_1") or ""),
             extra_image_2=str(data.get("extra_image_2") or ""),
+            ref_images=[str(item) for item in (data.get("ref_images") or []) if str(item).strip()],
             status=data.get("status") or "pending",
             message=str(data.get("message") or ""),
             remote_task_id=data.get("remote_task_id"),
@@ -162,6 +167,17 @@ class JobTask:
             image_size=str(data.get("image_size") or ""),
             output_name=str(data.get("output_name") or ""),
         )
+
+
+def task_ref_images(task: JobTask) -> list[str]:
+    """任务的全部固定参考图路径（不含目标图本身），顺序与行里一致。
+
+    「百货」行的参考图张数不限，存在 ref_images 里；批量出图与旧任务记录只有
+    extra_image_1 / extra_image_2，退回按这两张处理。
+    """
+    if task.ref_images:
+        return [path for path in task.ref_images if path]
+    return [path for path in (task.extra_image_1, task.extra_image_2) if path]
 
 
 @dataclass
@@ -846,10 +862,19 @@ class JobManager:
         # 比先建一个必然失败的 job、再让整张表变成「失败」清楚得多。
         if not str(settings.get("api_key") or "").strip():
             raise ValueError("请先在设置中填写 API Key")
-        output_raw = str(payload.get("output_dir") or settings.get("output_dir") or "").strip()
-        if not output_raw:
-            raise ValueError("请先在设置中配置输出文件夹")
-        output_base = assert_safe_directory(Path(output_raw), field_name="输出文件夹") / "百货"
+        # 百货全局保存地址：显式给了就用它本身；没给才回退到「设置里的输出目录\百货」
+        global_output_raw = str(payload.get("output_dir") or "").strip()
+        if global_output_raw:
+            output_base = assert_safe_directory(
+                Path(global_output_raw), field_name="百货保存地址"
+            )
+        else:
+            fallback_raw = str(settings.get("output_dir") or "").strip()
+            if not fallback_raw:
+                raise ValueError("请先设置百货保存地址（或在设置里配置输出文件夹）")
+            output_base = assert_safe_directory(
+                Path(fallback_raw), field_name="输出文件夹"
+            ) / "百货"
         output_base.mkdir(parents=True, exist_ok=True)
 
         concurrency = int(payload.get("concurrency") or settings.get("concurrency") or 6)
@@ -926,16 +951,21 @@ class JobManager:
                     continue
                 seen_refs.add(ref_key)
                 ref_paths.append(resolved_ref)
-            if len(ref_paths) > 3:
-                ref_paths = ref_paths[:3]
 
-            # 第一张是源图（商品主图），其余作为固定参考图；提交时源图放在最后，
-            # 和上游 referenceImages 里「参考图 + 主图」的顺序保持一致。
+            # 参考图张数不限：第一张是源图（商品主图），其余作为固定参考图；
+            # 提交时源图放在最后，和上游 referenceImages 里「参考图 + 主图」的顺序保持一致。
             source_path = ref_paths[0] if ref_paths else None
             extra_paths = ref_paths[1:] if ref_paths else []
 
             prompt_name = folder_name_from_prompt(prompt, 32)
-            row_dir = output_base / f"行{index + 1}-{prompt_name}"
+            # 行级保存地址优先：单独指定时直接写进该目录，不再套「行N-提示词」子目录
+            row_output_raw = str(row.get("output_dir") or "").strip()
+            if row_output_raw:
+                row_dir = assert_safe_directory(
+                    Path(row_output_raw), field_name=f"第 {index + 1} 行保存地址"
+                )
+            else:
+                row_dir = output_base / f"行{index + 1}-{prompt_name}"
             row_dir.mkdir(parents=True, exist_ok=True)
 
             row_key = str(row.get("key") or "").strip() or uuid.uuid4().hex[:12]
@@ -961,6 +991,7 @@ class JobManager:
                         output_dir=str(row_dir.resolve()),
                         extra_image_1=str(extra_paths[0]) if len(extra_paths) > 0 else "",
                         extra_image_2=str(extra_paths[1]) if len(extra_paths) > 1 else "",
+                        ref_images=[str(path) for path in extra_paths],
                         row_key=row_key,
                         row_index=index,
                         model=model,
@@ -1243,7 +1274,7 @@ class JobManager:
             # Do not touch tasks that already finished (e.g. on retry runs)
             if task.status in {"success", "failed", "cancelled"}:
                 continue
-            for raw_path in (task.extra_image_1, task.extra_image_2):
+            for raw_path in task_ref_images(task):
                 if raw_path and raw_path not in fixed_url_lookup:
                     try:
                         task.status = "uploading"
@@ -1257,7 +1288,7 @@ class JobManager:
                         for t in job.tasks:
                             if t.status == "success":
                                 continue
-                            if t.extra_image_1 == raw_path or t.extra_image_2 == raw_path:
+                            if raw_path in task_ref_images(t):
                                 t.status = "failed"
                                 t.message = "固定参考图上传失败：" + clip(exc)
                         await self._save_jobs()
@@ -1325,7 +1356,7 @@ class JobManager:
 
             # Build fixed_url_list from pre-uploaded lookup
             fixed_url_list: list[str] = []
-            for raw_path in (task.extra_image_1, task.extra_image_2):
+            for raw_path in task_ref_images(task):
                 if raw_path and raw_path in fixed_url_lookup:
                     fixed_url_list.append(fixed_url_lookup[raw_path])
 

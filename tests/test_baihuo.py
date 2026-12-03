@@ -162,7 +162,8 @@ class BaihuoBackendTests(unittest.TestCase):
 
         self.assertEqual(job.kind, "baihuo")
         self.assertEqual(len(job.tasks), 3)
-        self.assertTrue(job.output_dir.endswith("百货"))
+        # 显式给了「百货保存地址」就直接用它本身，不再额外套一层「百货」
+        self.assertEqual(job.output_dir, str(self.output_dir.resolve()))
 
         tasks_a = [task for task in job.tasks if task.row_key == "row-a"]
         self.assertEqual(len(tasks_a), 2)
@@ -190,6 +191,78 @@ class BaihuoBackendTests(unittest.TestCase):
         as_dict = job.to_dict()
         self.assertEqual(as_dict["kind"], "baihuo")
         self.assertEqual({item["row_key"] for item in as_dict["tasks"]}, {"row-a", "row-b"})
+
+    def test_rows_job_falls_back_to_settings_output_dir(self) -> None:
+        # 没给「百货保存地址」时退回设置里的输出目录，并在其下建「百货」
+        job = asyncio.run(
+            self.manager.create_rows_job(
+                {
+                    "rows": [
+                        {
+                            "key": "row-a",
+                            "model": "nano-banana-2",
+                            "prompt": "回退输出目录",
+                            "aspect_ratio": "1:1",
+                            "count": 1,
+                            "refs": [],
+                        }
+                    ],
+                }
+            )
+        )
+        self.assertEqual(job.output_dir, str((self.output_dir / "百货").resolve()))
+        self.assertIn("行1-", job.tasks[0].output_dir)
+
+    def test_row_output_dir_overrides_global_address(self) -> None:
+        # 行级保存地址优先：直接写进该目录，不再套「行N-提示词」子目录
+        row_out = self.output_dir / "指定行目录"
+        row_out.mkdir(parents=True, exist_ok=True)
+        job = asyncio.run(
+            self.manager.create_rows_job(
+                {
+                    "output_dir": str(self.output_dir),
+                    "rows": [
+                        {
+                            "key": "row-a",
+                            "model": "nano-banana-2",
+                            "prompt": "行级地址",
+                            "aspect_ratio": "1:1",
+                            "count": 1,
+                            "output_dir": str(row_out),
+                            "refs": [],
+                        }
+                    ],
+                }
+            )
+        )
+        task = job.tasks[0]
+        self.assertEqual(task.output_dir, str(row_out.resolve()))
+        self.assertEqual(job.output_dir, str(self.output_dir.resolve()))
+
+    def test_reference_images_are_unlimited_and_first_is_source(self) -> None:
+        refs = [self.ref(f"ref-{index}.png", (20 * index, 60, 120)) for index in range(5)]
+        job = asyncio.run(
+            self.manager.create_rows_job(
+                {
+                    "output_dir": str(self.output_dir),
+                    "rows": [
+                        {
+                            "key": "row-a",
+                            "model": "nano-banana-2",
+                            "prompt": "五张参考图",
+                            "aspect_ratio": "1:1",
+                            "count": 1,
+                            "refs": [{"path": str(path)} for path in refs],
+                        }
+                    ],
+                }
+            )
+        )
+        task = job.tasks[0]
+        # 张数不限；第一张是源图，其余全部作为固定参考图
+        self.assertEqual(task.image_path, str(refs[0].resolve()))
+        self.assertEqual(task.ref_images, [str(path.resolve()) for path in refs[1:]])
+        self.assertEqual(task.output_name, "ref-0")
 
     def test_duplicate_reference_paths_are_deduped(self) -> None:
         same = self.ref("same.png")

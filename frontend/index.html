@@ -350,6 +350,7 @@
                 <col class="bh-w-ratio" />
                 <col class="bh-w-res" />
                 <col class="bh-w-count" />
+                <col class="bh-w-out" />
                 <col class="bh-w-status" />
                 <col class="bh-w-actions" />
               </colgroup>
@@ -366,6 +367,7 @@
                   <th scope="col">比例</th>
                   <th scope="col">分辨率</th>
                   <th scope="col">次数</th>
+                  <th scope="col">保存到</th>
                   <th scope="col">状态</th>
                   <th class="bh-th-actions" scope="col">操作</th>
                 </tr>
@@ -396,8 +398,12 @@
               </p>
               <p class="bh-output">
                 <i data-lucide="folder-open"></i>
-                <span id="bh-output-path">输出至 --</span>
-                <button id="bh-open-settings" class="bh-link" type="button">修改</button>
+                <span class="bh-output-label">百货保存到</span>
+                <input id="bh-output-dir" class="bh-output-input" type="text" spellcheck="false"
+                       placeholder="默认：设置里的输出目录\百货" aria-label="百货全局保存地址" />
+                <button id="bh-output-pick" class="bh-link" type="button">选择</button>
+                <button id="bh-output-clear" class="bh-link" type="button">清除</button>
+                <button id="bh-open-settings" class="bh-link" type="button">默认设置</button>
               </p>
             </div>
             <div class="bh-footer-action">
