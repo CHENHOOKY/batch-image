@@ -35,6 +35,8 @@
     selected: new Set(),
     // 百货全局保存地址（空 = 回退到设置里的输出目录\百货）
     outputDir: "",
+    // 结果目录结构：row = 一行一个文件夹，flat = 全部放一个文件夹
+    folderMode: "row",
     models: FALLBACK_MODELS,
     prices: {},
     settings: null,
@@ -285,6 +287,7 @@
         rows: parsed.slice(0, MAX_ROWS).map((item) => makeRow(item)),
         jobId: null,
         outputDir: "",
+        folderMode: "row",
       };
     }
     if (parsed && Array.isArray(parsed.rows)) {
@@ -292,9 +295,10 @@
         rows: parsed.rows.slice(0, MAX_ROWS).map((item) => makeRow(item)),
         jobId: parsed.jobId ? String(parsed.jobId) : null,
         outputDir: parsed.outputDir ? String(parsed.outputDir) : "",
+        folderMode: parsed.folderMode === "flat" ? "flat" : "row",
       };
     }
-    return { rows: null, jobId: null, outputDir: "" };
+    return { rows: null, jobId: null, outputDir: "", folderMode: "row" };
   }
 
   function saveRows() {
@@ -319,6 +323,7 @@
           })),
           jobId: state.jobId,
           outputDir: state.outputDir,
+          folderMode: state.folderMode,
           savedAt: Date.now(),
         })
       );
@@ -399,6 +404,7 @@
     outputDir: $("bh-output-dir"),
     outputPick: $("bh-output-pick"),
     outputClear: $("bh-output-clear"),
+    folders: $("bh-folders"),
     toast: $("bh-toast"),
     fileInput: $("bh-file-input"),
   };
@@ -850,6 +856,15 @@
         ? `默认：${fallback}\\百货`
         : "默认：设置里的输出目录\\百货";
       el.outputDir.title = state.outputDir || (fallback ? `${fallback}\\百货` : "");
+    }
+
+    if (el.folders) {
+      const flat = state.folderMode === "flat";
+      el.folders.querySelectorAll("[data-folder-mode]").forEach((button) => {
+        const active = (button.getAttribute("data-folder-mode") === "flat") === flat;
+        button.classList.toggle("is-active", active);
+        button.setAttribute("aria-pressed", active ? "true" : "false");
+      });
     }
   }
 
@@ -1741,6 +1756,8 @@
     const payload = {
       // 百货全局保存地址；留空时后端回退到「设置里的输出目录\百货」
       output_dir: String(state.outputDir || "").trim(),
+      // row = 一行一个文件夹，flat = 所有行放进同一个文件夹
+      folder_mode: state.folderMode === "flat" ? "flat" : "row",
       concurrency: (state.settings && state.settings.concurrency) || 6,
       rows: target.map((row) => ({
         key: row.id,
@@ -2071,6 +2088,17 @@
       });
     }
     if (el.outputPick) el.outputPick.addEventListener("click", pickGlobalOutput);
+    if (el.folders) {
+      el.folders.addEventListener("click", (event) => {
+        const button = event.target.closest("[data-folder-mode]");
+        if (!button) return;
+        const mode = button.getAttribute("data-folder-mode") === "flat" ? "flat" : "row";
+        if (state.folderMode === mode) return;
+        state.folderMode = mode;
+        saveRows();
+        updateFooter();
+      });
+    }
     if (el.outputClear) {
       el.outputClear.addEventListener("click", () => {
         state.outputDir = "";
@@ -2528,6 +2556,7 @@
       state.rows = stored.rows || [makeRow(), makeRow(), makeRow()];
       state.jobId = stored.jobId || null;
       state.outputDir = stored.outputDir || "";
+      state.folderMode = stored.folderMode === "flat" ? "flat" : "row";
       render();
       await Promise.allSettled([loadMeta(), loadSettings()]);
       // 模型列表可能刚刚换成新的，兜底修正行内模型与比例

@@ -6,6 +6,9 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .config import ALL_ASPECT_RATIOS, get_model_info, validate_external_http_url
 
+#: 「百货」结果目录结构：row = 一行一个文件夹，flat = 所有行放进同一个文件夹
+FOLDER_MODES: frozenset[str] = frozenset({"row", "flat"})
+
 
 class SettingsUpdate(BaseModel):
     api_key: str | None = None
@@ -274,9 +277,19 @@ class RowJobCreate(BaseModel):
     """一次提交的多行任务。"""
 
     output_dir: str | None = None
+    #: ``row`` = 一行一个文件夹，``flat`` = 所有行的结果放进同一个文件夹
+    folder_mode: str = "row"
     concurrency: int | None = Field(default=None, ge=1, le=10)
     poll_interval_sec: float | None = Field(default=None, ge=1, le=60)
     rows: list[RowCreate] = Field(..., min_length=1, max_length=50)
+
+    @field_validator("folder_mode")
+    @classmethod
+    def clean_folder_mode(cls, value: str) -> str:
+        cleaned = str(value or "").strip().lower() or "row"
+        if cleaned not in FOLDER_MODES:
+            raise ValueError("保存方式只支持「一行一个文件夹」或「全部一个文件夹」")
+        return cleaned
 
 
 class UploadImageRequest(BaseModel):

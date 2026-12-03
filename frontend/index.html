@@ -405,6 +405,15 @@
                 <button id="bh-output-clear" class="bh-link" type="button">清除</button>
                 <button id="bh-open-settings" class="bh-link" type="button">默认设置</button>
               </p>
+              <p class="bh-output bh-output-mode">
+                <span class="bh-output-label">保存方式</span>
+                <span id="bh-folders" class="bh-folders" role="group" aria-label="结果保存方式">
+                  <button class="bh-folders-opt" type="button" data-folder-mode="row"
+                          title="每行结果各自放进「行N-提示词」子文件夹">一行一个文件夹</button>
+                  <button class="bh-folders-opt" type="button" data-folder-mode="flat"
+                          title="所有行的结果直接放进同一个目录">全部放一个文件夹</button>
+                </span>
+              </p>
             </div>
             <div class="bh-footer-action">
               <p class="bh-warn">

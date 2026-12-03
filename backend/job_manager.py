@@ -71,6 +71,21 @@ def display_image_name(path: Path) -> str:
     return name
 
 
+def unique_task_name(base: str, used: set[str]) -> str:
+    """同一批任务写进同一个目录时，给重名的输出名加序号（_2、_3…）。
+
+    「全部放一个文件夹」模式下多行共用目录，而同名源图很常见：不提前错开的话
+    几个任务会同时落到 ``商品图.png`` 上，谁后下载谁覆盖。
+    """
+    name = base
+    index = 2
+    while name in used:
+        name = f"{base}_{index}"
+        index += 1
+    used.add(name)
+    return name
+
+
 def unique_output_path(directory: Path, stem: str, suffix: str) -> Path:
     candidate = directory / f"{stem}{suffix}"
     if not candidate.exists():
@@ -877,6 +892,11 @@ class JobManager:
             ) / "百货"
         output_base.mkdir(parents=True, exist_ok=True)
 
+        # 保存方式：row = 一行一个文件夹（默认），flat = 所有行放进同一个文件夹
+        folder_mode = str(payload.get("folder_mode") or "row").strip().lower()
+        if folder_mode not in {"row", "flat"}:
+            raise ValueError("保存方式只支持「一行一个文件夹」或「全部一个文件夹」")
+
         concurrency = int(payload.get("concurrency") or settings.get("concurrency") or 6)
         concurrency = max(1, min(concurrency, 10))
         poll_interval_sec = float(
@@ -906,6 +926,8 @@ class JobManager:
         total_images = 0
         job_tasks: list[JobTask] = []
         used_row_keys: set[str] = set()
+        # 目录 -> 已经用掉的输出名；flat 模式下多行共用同一个目录，重名要错开
+        used_output_names: dict[str, set[str]] = {}
 
         for order, row in enumerate(rows):
             index = int(row.get("index") if row.get("index") is not None else order)
@@ -964,9 +986,14 @@ class JobManager:
                 row_dir = assert_safe_directory(
                     Path(row_output_raw), field_name=f"第 {index + 1} 行保存地址"
                 )
+            elif folder_mode == "flat":
+                # 全部放一个文件夹：不再按行建子目录，所有行直接写进保存地址
+                row_dir = output_base
             else:
                 row_dir = output_base / f"行{index + 1}-{prompt_name}"
             row_dir.mkdir(parents=True, exist_ok=True)
+            # 同一个目录里可能落多行结果（flat 模式），提前把重名的输出名错开
+            names_in_dir = used_output_names.setdefault(str(row_dir.resolve()), set())
 
             row_key = str(row.get("key") or "").strip() or uuid.uuid4().hex[:12]
             if row_key in used_row_keys:
@@ -977,9 +1004,10 @@ class JobManager:
             source_stem = Path(source_name).stem or f"行{index + 1}"
 
             for copy_index in range(count):
-                output_name = (
+                base_name = (
                     source_stem if count == 1 else f"{source_stem}_{copy_index + 1:02d}"
                 )
+                output_name = unique_task_name(base_name, names_in_dir)
                 job_tasks.append(
                     JobTask(
                         id=uuid.uuid4().hex[:10],

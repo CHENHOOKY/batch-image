@@ -22,7 +22,7 @@ from backend import api_client, config, uploads
 from backend.api_client import NoovaApiError, NoovaClient
 from backend.config import validate_external_http_url
 from backend.job_manager import BatchJob, JobManager, JobTask
-from backend.models import RowCreate
+from backend.models import RowCreate, RowJobCreate
 
 
 def make_png(path: Path, color: tuple[int, int, int] = (200, 50, 50), size: tuple[int, int] = (32, 32)) -> Path:
@@ -238,6 +238,97 @@ class BaihuoBackendTests(unittest.TestCase):
         task = job.tasks[0]
         self.assertEqual(task.output_dir, str(row_out.resolve()))
         self.assertEqual(job.output_dir, str(self.output_dir.resolve()))
+
+    def test_rows_job_flat_mode_puts_every_row_in_one_folder(self) -> None:
+        # 「全部放一个文件夹」：不再按行建「行N-提示词」子目录
+        first = self.ref("flat-a.png")
+        second = self.ref("flat-b.png", (30, 120, 60))
+        job = asyncio.run(
+            self.manager.create_rows_job(
+                {
+                    "output_dir": str(self.output_dir),
+                    "folder_mode": "flat",
+                    "rows": [
+                        {
+                            "key": "row-a",
+                            "model": "nano-banana-2",
+                            "prompt": "第一行",
+                            "aspect_ratio": "1:1",
+                            "count": 1,
+                            "refs": [{"path": str(first)}],
+                        },
+                        {
+                            "key": "row-b",
+                            "model": "nano-banana-2",
+                            "prompt": "第二行",
+                            "aspect_ratio": "1:1",
+                            "count": 1,
+                            "refs": [{"path": str(second)}],
+                        },
+                    ],
+                }
+            )
+        )
+        self.assertEqual({task.output_dir for task in job.tasks}, {str(self.output_dir.resolve())})
+        self.assertEqual({task.output_name for task in job.tasks}, {"flat-a", "flat-b"})
+
+    def test_flat_mode_names_do_not_collide(self) -> None:
+        # 同一个目录里两行用同一张源图：输出名要提前错开，避免互相覆盖
+        same = self.ref("same-flat.png")
+        job = asyncio.run(
+            self.manager.create_rows_job(
+                {
+                    "output_dir": str(self.output_dir),
+                    "folder_mode": "flat",
+                    "rows": [
+                        {
+                            "key": "row-a",
+                            "model": "nano-banana-2",
+                            "prompt": "第一段提示词",
+                            "aspect_ratio": "1:1",
+                            "count": 1,
+                            "refs": [{"path": str(same)}],
+                        },
+                        {
+                            "key": "row-b",
+                            "model": "nano-banana-2",
+                            "prompt": "第二段提示词",
+                            "aspect_ratio": "1:1",
+                            "count": 1,
+                            "refs": [{"path": str(same)}],
+                        },
+                    ],
+                }
+            )
+        )
+        self.assertEqual(sorted(task.output_name for task in job.tasks), ["same-flat", "same-flat_2"])
+
+    def test_unknown_folder_mode_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValidationError, "保存方式"):
+            RowJobCreate(
+                output_dir=str(self.output_dir),
+                folder_mode="weird",
+                rows=[{"model": "nano-banana-2", "prompt": "保存方式", "aspect_ratio": "1:1"}],
+            )
+        with self.assertRaisesRegex(ValueError, "保存方式"):
+            asyncio.run(
+                self.manager.create_rows_job(
+                    {
+                        "output_dir": str(self.output_dir),
+                        "folder_mode": "weird",
+                        "rows": [
+                            {
+                                "key": "row-a",
+                                "model": "nano-banana-2",
+                                "prompt": "保存方式",
+                                "aspect_ratio": "1:1",
+                                "count": 1,
+                                "refs": [],
+                            }
+                        ],
+                    }
+                )
+            )
 
     def test_reference_images_are_unlimited_and_first_is_source(self) -> None:
         refs = [self.ref(f"ref-{index}.png", (20 * index, 60, 120)) for index in range(5)]
